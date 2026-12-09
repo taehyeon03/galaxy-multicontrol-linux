@@ -40,8 +40,13 @@ cd galaxy-multicontrol
   offset along the edge). The orange edge is where the cursor crosses.
 - **USB**: plug the cable in. Done.
 - **Wireless**: press **태블릿 추가**, then on the tablet open Settings → Connections →
-  Bluetooth and tap `<hostname> MC` within 2 minutes. Afterwards it reconnects by itself.
-  New pairings are accepted only during that window.
+  Bluetooth and tap `<hostname>` within 2 minutes. New pairings are accepted only
+  during that window.
+  Then tap the gear next to it and turn off **Calls** and **Audio**, leaving only
+  **Input device**: otherwise tapping it to reconnect starts with an audio link over
+  classic Bluetooth, which the laptop refuses, and the input link times out.
+- While the cable is plugged in, adb over Wi-Fi is enabled too, so clipboard sharing
+  keeps working wirelessly (until the tablet reboots).
 - **Ctrl+Alt+M** jumps back to the laptop at any time.
 - Top-bar icon shows where control is (purple = tablet). Crossing shows an animation
   and the laptop cursor is hidden while the tablet has control.
