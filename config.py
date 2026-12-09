@@ -1,0 +1,62 @@
+"""Shared settings file and IPC helpers for the daemon and the settings app."""
+import json
+import os
+import socket
+
+APP_ID = "io.github.galaxy_multicontrol"
+CONFIG_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")),
+                          "galaxy-multicontrol")
+CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
+RUNTIME = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
+SOCKET_PATH = os.path.join(RUNTIME, "galaxy-multicontrol.sock")
+LOCK_PATH = os.path.join(RUNTIME, "galaxy-multicontrol.lock")
+
+DEFAULTS = {
+    "side": "right",          # 노트북 기준 태블릿 위치: right / left / top / bottom
+    "offset_mm": 0.0,         # 맞닿은 변을 따라 태블릿이 밀린 거리 (mm)
+    "touchpad_speed": 0.30,   # 터치패드 단위 -> HID 카운트
+    "mouse_speed": 0.6,       # 외장 마우스 카운트 -> HID 카운트
+    "scroll_units": 40,       # 두 손가락 이동량 per 휠 한 칸 (작을수록 빠름)
+    "natural_scroll": True,
+    "tap_to_click": True,
+    "push_threshold": 25,
+    "gain": 2.04,             # 태블릿 커서 px / HID count (측정값)
+    "wireless": True,         # BLE HID (블루투스로 태블릿 조작)
+}
+
+
+def load():
+    cfg = dict(DEFAULTS)
+    try:
+        with open(CONFIG_PATH) as f:
+            cfg.update(json.load(f))
+    except (OSError, ValueError):
+        pass
+    return cfg
+
+
+def save(cfg):
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    tmp = CONFIG_PATH + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(cfg, f, indent=2, ensure_ascii=False)
+    os.replace(tmp, CONFIG_PATH)
+
+
+def ipc(cmd, timeout=1.0):
+    """Send one command to the running daemon. Returns dict or None if not running."""
+    try:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(timeout)
+        s.connect(SOCKET_PATH)
+        s.sendall((json.dumps({"cmd": cmd}) + "\n").encode())
+        data = b""
+        while not data.endswith(b"\n"):
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+        s.close()
+        return json.loads(data)
+    except (OSError, ValueError):
+        return None

@@ -1,0 +1,38 @@
+"""Linux evdev key codes -> USB HID usage codes."""
+from evdev import ecodes as e
+
+MODIFIERS = {
+    e.KEY_LEFTCTRL: 0x01, e.KEY_LEFTSHIFT: 0x02, e.KEY_LEFTALT: 0x04, e.KEY_LEFTMETA: 0x08,
+    e.KEY_RIGHTCTRL: 0x10, e.KEY_RIGHTSHIFT: 0x20, e.KEY_RIGHTALT: 0x40, e.KEY_RIGHTMETA: 0x80,
+}
+
+KEYS = {}
+for i, k in enumerate("ABCDEFGHIJKLMNOPQRSTUVWXYZ"):
+    KEYS[getattr(e, "KEY_" + k)] = 0x04 + i
+for i, k in enumerate("1234567890"):
+    KEYS[getattr(e, "KEY_" + k)] = 0x1E + i
+for i in range(12):
+    KEYS[getattr(e, f"KEY_F{i + 1}")] = 0x3A + i
+KEYS.update({
+    e.KEY_ENTER: 0x28, e.KEY_ESC: 0x29, e.KEY_BACKSPACE: 0x2A, e.KEY_TAB: 0x2B,
+    e.KEY_SPACE: 0x2C, e.KEY_MINUS: 0x2D, e.KEY_EQUAL: 0x2E, e.KEY_LEFTBRACE: 0x2F,
+    e.KEY_RIGHTBRACE: 0x30, e.KEY_BACKSLASH: 0x31, e.KEY_SEMICOLON: 0x33,
+    e.KEY_APOSTROPHE: 0x34, e.KEY_GRAVE: 0x35, e.KEY_COMMA: 0x36, e.KEY_DOT: 0x37,
+    e.KEY_SLASH: 0x38, e.KEY_CAPSLOCK: 0x39, e.KEY_SYSRQ: 0x46, e.KEY_SCROLLLOCK: 0x47,
+    e.KEY_PAUSE: 0x48, e.KEY_INSERT: 0x49, e.KEY_HOME: 0x4A, e.KEY_PAGEUP: 0x4B,
+    e.KEY_DELETE: 0x4C, e.KEY_END: 0x4D, e.KEY_PAGEDOWN: 0x4E, e.KEY_RIGHT: 0x4F,
+    e.KEY_LEFT: 0x50, e.KEY_DOWN: 0x51, e.KEY_UP: 0x52, e.KEY_NUMLOCK: 0x53,
+    e.KEY_KPSLASH: 0x54, e.KEY_KPASTERISK: 0x55, e.KEY_KPMINUS: 0x56, e.KEY_KPPLUS: 0x57,
+    e.KEY_KPENTER: 0x58, e.KEY_KP1: 0x59, e.KEY_KP2: 0x5A, e.KEY_KP3: 0x5B, e.KEY_KP4: 0x5C,
+    e.KEY_KP5: 0x5D, e.KEY_KP6: 0x5E, e.KEY_KP7: 0x5F, e.KEY_KP8: 0x60, e.KEY_KP9: 0x61,
+    e.KEY_KP0: 0x62, e.KEY_KPDOT: 0x63, e.KEY_102ND: 0x64, e.KEY_COMPOSE: 0x65,
+    e.KEY_HANGEUL: 0x90, e.KEY_HANJA: 0x91,  # 한/영, 한자 (HID LANG1/LANG2)
+})
+
+# Media keys -> HID consumer page usages
+CONSUMER = {
+    e.KEY_VOLUMEUP: 0xE9, e.KEY_VOLUMEDOWN: 0xEA, e.KEY_MUTE: 0xE2,
+    e.KEY_PLAYPAUSE: 0xCD, e.KEY_NEXTSONG: 0xB5, e.KEY_PREVIOUSSONG: 0xB6,
+    e.KEY_STOPCD: 0xB7, e.KEY_BRIGHTNESSUP: 0x6F, e.KEY_BRIGHTNESSDOWN: 0x70,
+    e.KEY_HOMEPAGE: 0x223, e.KEY_BACK: 0x224, e.KEY_SEARCH: 0x221,
+}

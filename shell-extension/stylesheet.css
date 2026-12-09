@@ -1,0 +1,17 @@
+.gmc-chip {
+  background-color: rgba(30, 30, 36, 0.92);
+  color: #ffffff;
+  border-radius: 999px;
+  padding: 8px 16px;
+  spacing: 8px;
+  font-weight: bold;
+  font-size: 13pt;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+}
+.gmc-chip-icon { icon-size: 20px; }
+.gmc-chip.gmc-to-tablet { border-color: #c061cb; }
+.gmc-chip.gmc-to-laptop { border-color: #62a0ea; }
+.gmc-panel-icon { icon-size: 16px; }
+.gmc-panel-active .gmc-panel-icon { color: #dc8add; }
+.gmc-panel-off .gmc-panel-icon { color: rgba(255, 255, 255, 0.45); }

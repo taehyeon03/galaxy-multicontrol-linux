@@ -1,0 +1,62 @@
+# Galaxy Multi Control (Ubuntu ↔ Galaxy Tab)
+
+Use an Ubuntu laptop's touchpad, mouse and keyboard on a Galaxy Tab (any Android,
+iPad or PC also works over Bluetooth). Push the cursor past the screen edge where
+the tablet sits and control moves to the tablet; push back to return.
+Works like Samsung Multi Control, without any app on the tablet.
+
+| Connection | Tablet side | How |
+|---|---|---|
+| USB cable (preferred) | nothing | Android Open Accessory v2: laptop registers a USB HID mouse/keyboard on the tablet |
+| Wireless | pair once in Bluetooth settings | BLE HID over GATT: laptop advertises as a Bluetooth keyboard/mouse |
+
+With USB debugging on, `adb` is used only to read the tablet cursor position and
+screen size (exact return edge). Without it the position is estimated.
+
+## Install (Ubuntu 24.04, GNOME)
+
+```bash
+git clone <this repo> galaxy-multicontrol
+cd galaxy-multicontrol
+./install.sh
+```
+
+- Installs into `~/.local/share/galaxy-multicontrol`, adds an app launcher, auto-start,
+  and the GNOME Shell extension. Needs `sudo` only for missing apt packages
+  (`python3-gi gir1.2-adw-1 python3-tk python3-venv adb`) or to add you to the `input` group.
+- Log out and back in once so GNOME loads the extension.
+- Remove with `./uninstall.sh`.
+
+## Use
+
+- Open **Galaxy Multi Control** from the app grid.
+- **Arrangement**: drag the tablet to where it physically sits (right/left/top/bottom,
+  offset along the edge). The orange edge is where the cursor crosses.
+- **USB**: plug the cable in. Done.
+- **Wireless**: press **태블릿 추가**, then on the tablet open Settings → Connections →
+  Bluetooth and tap `<hostname> MC` within 2 minutes. Afterwards it reconnects by itself.
+  New pairings are accepted only during that window.
+- **Ctrl+Alt+M** jumps back to the laptop at any time.
+- Top-bar icon shows where control is (purple = tablet). Crossing shows an animation
+  and the laptop cursor is hidden while the tablet has control.
+
+## Files
+
+| File | Role |
+|---|---|
+| `core.py` | background daemon: input capture (evdev), edge logic, switching, IPC |
+| `aoa.py` | USB transport (AOA v2 HID) |
+| `ble_hid.py` | Bluetooth transport (BLE HID over GATT via BlueZ D-Bus) |
+| `keymap.py` | Linux key codes → HID usages |
+| `app.py` | settings app (GTK4 + libadwaita); `app.py --daemon` runs the daemon |
+| `config.py` | settings file `~/.config/galaxy-multicontrol/config.json`, IPC socket |
+| `shell-extension/` | GNOME Shell extension: pressure-barrier edge, animations, cursor warp, top-bar indicator |
+
+Logs: `~/.cache/galaxy-multicontrol/daemon.log`.
+
+## Notes
+
+- Requires GNOME on Wayland or X11. Without the extension, an XWayland edge strip is
+  used as a fallback (less reliable).
+- The tablet's pointer acceleration curve in `core.py` (`ACCEL`) was measured on a
+  Galaxy Tab S8; adjust for other devices if the return edge feels off on wireless.
