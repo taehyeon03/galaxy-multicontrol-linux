@@ -209,7 +209,7 @@ class Advertisement(dbus.service.Object):
     def __init__(self, bus, name):
         self.path = f"{BASE}/adv0"
         self.name = name
-        self.discoverable = False
+        self.discoverable = True
         super().__init__(bus, self.path)
 
     def props(self):
@@ -255,7 +255,10 @@ class Agent(dbus.service.Object):
 
     @dbus.service.method(AGENT_IFACE, in_signature="os")
     def AuthorizeService(self, device, uuid):
-        self._check(f"service {uuid}", device)
+        # Only GATT (HID over LE) is wanted; refuse classic profiles such as audio,
+        # so the tablet does not start routing sound to the laptop.
+        self.owner.log(f"클래식 프로필 거절: {uuid}")
+        raise Rejected("only HID over GATT")
 
     @dbus.service.method(AGENT_IFACE)
     def Cancel(self):
@@ -319,8 +322,35 @@ class BleHid:
         self.bus.add_signal_receiver(self._props_changed, dbus_interface=PROP_IFACE,
                                      signal_name="PropertiesChanged", arg0="org.bluez.Device1",
                                      path_keyword="path")
+        self.bus.add_signal_receiver(self._bluez_owner, signal_name="NameOwnerChanged",
+                                     dbus_interface="org.freedesktop.DBus", arg0=BLUEZ)
         GLib.timeout_add(1000, self._tick)
         GLib.MainLoop().run()
+
+    def _bluez_owner(self, name, old, new):
+        """bluetoothd restarted: our GATT app and advertisement are gone; register again."""
+        if not new:
+            self.ready = False
+            self.subscribed.clear()
+            self.connected_hosts.clear()
+            self.log("bluetoothd 중지됨")
+            return
+        self.log("bluetoothd 재시작됨 → 무선 다시 등록")
+
+        def again():
+            try:
+                self.adapter_path = self._find_adapter()
+                if not self.adapter_path:
+                    return True          # adapter not back yet: retry
+                self._register()
+                if self.pairing:
+                    GLib.timeout_add(1500, lambda: self._start_pairing(
+                        max(10, int(self.pair_until - time.time()))) and False)
+            except dbus.exceptions.DBusException as ex:
+                self.log("무선 재등록 실패:", ex.get_dbus_message())
+                return True
+            return False
+        GLib.timeout_add(1500, again)
 
     def _find_adapter(self):
         om = dbus.Interface(self.bus.get_object(BLUEZ, "/"), OM_IFACE)
@@ -407,17 +437,34 @@ class BleHid:
             agents.RequestDefaultAgent(self.agent._object_path)
         except dbus.exceptions.DBusException as ex:
             self.log("기본 에이전트 요청 실패:", ex.get_dbus_message())
+        # BlueZ rejects incoming pairing before asking the agent when the adapter is not
+        # pairable (desktop settings panels turn it off when they close)
+        try:
+            props = dbus.Interface(self.bus.get_object(BLUEZ, self.adapter_path), PROP_IFACE)
+            props.Set("org.bluez.Adapter1", "PairableTimeout", dbus.UInt32(0))
+            props.Set("org.bluez.Adapter1", "Pairable", dbus.Boolean(True))
+            # The tablet bonds over classic Bluetooth when it knows the laptop as dual-mode;
+            # BlueZ refuses classic connections from unknown devices unless discoverable.
+            # The bond then also yields LE keys (cross-transport key derivation).
+            props.Set("org.bluez.Adapter1", "DiscoverableTimeout", dbus.UInt32(seconds))
+            props.Set("org.bluez.Adapter1", "Discoverable", dbus.Boolean(True))
+        except dbus.exceptions.DBusException as ex:
+            self.log("Pairable 설정 실패:", ex.get_dbus_message())
         self.pairing = True
         self.pair_until = time.time() + seconds
-        self.adv.discoverable = True
-        self._readvertise()
+        # advertisement stays as registered (always discoverable): re-registering it
+        # while the controller is busy has crashed bluetoothd (BlueZ bug), dropping
+        # every Bluetooth device including the mouse. Pairing stays gated by the agent.
         self.log(f"페어링 모드 {seconds}초: 태블릿 블루투스 설정에서 '{self.name}' 선택")
         return False
 
     def _stop_pairing(self):
         self.pairing = False
-        self.adv.discoverable = False
-        self._readvertise()
+        try:
+            dbus.Interface(self.bus.get_object(BLUEZ, self.adapter_path), PROP_IFACE).Set(
+                "org.bluez.Adapter1", "Discoverable", dbus.Boolean(False))
+        except dbus.exceptions.DBusException:
+            pass
         try:
             agents = dbus.Interface(self.bus.get_object(BLUEZ, "/org/bluez"), AGENT_MANAGER)
             agents.UnregisterAgent(self.agent._object_path)
@@ -484,19 +531,10 @@ class BleHid:
         GLib.timeout_add(4000, self._check_subscribed, path)
 
     def _check_subscribed(self, path):
-        """Tablet linked but its HID host did not subscribe (e.g. it connected while this
-        daemon was not running and saw no HID service, then gave up). Drop the link once:
-        Android reconnects bonded HID devices by itself and re-discovers the service."""
+        """Tablet linked but its HID host has not subscribed (yet). Only log it: dropping
+        the link from here cut off HID set-ups that were still in progress."""
         if path in self.connected_hosts and MOUSE_ID not in self.subscribed:
-            now = time.time()
-            if now - getattr(self, "_last_kick", 0) > 30:
-                self._last_kick = now
-                self.log("구독 없음 → 링크를 끊어 태블릿이 HID로 다시 연결하게 함")
-                try:
-                    dbus.Interface(self.bus.get_object(BLUEZ, path), "org.bluez.Device1").Disconnect(
-                        reply_handler=lambda: None, error_handler=lambda ex: None)
-                except dbus.exceptions.DBusException:
-                    pass
+            self.log("태블릿 연결됨, HID 구독 대기 중")
         return False
 
     def _props_changed(self, iface, changed, invalidated, path=None):

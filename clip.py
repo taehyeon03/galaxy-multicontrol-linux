@@ -33,8 +33,13 @@ def parcel_bytes(out):
 
 
 def clip_text(parcel):
-    """First plain-text String8 of the ClipData items (TextUtils kind=1 + String8)."""
+    """First plain-text String8 of the ClipData items (TextUtils kind=1 + String8).
+
+    A false match can start one word early, where the "string" is really the low
+    byte of the next length field (kind 1, length 1, then the real length word):
+    when a valid string also starts one word later, that one is the real text."""
     n = len(parcel)
+    found = {}
     for i in range(0, n - 8, 4):
         if int.from_bytes(parcel[i:i + 4], "little") != 1:
             continue
@@ -45,9 +50,12 @@ def clip_text(parcel):
         if any(b < 0x20 and b not in (9, 10, 13) for b in raw):
             continue
         try:
-            return raw.decode("utf-8")
+            found[i] = raw.decode("utf-8")
         except UnicodeDecodeError:
             continue
+    for i in sorted(found):
+        if i + 4 not in found:
+            return found[i].replace("\r\n", "\n")
     return None
 
 
