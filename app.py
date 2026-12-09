@@ -286,6 +286,14 @@ class Window(Adw.ApplicationWindow):
         g.add(self.switch_row("탭하여 클릭", "한 손가락 탭 = 클릭, 두 손가락 탭 = 오른쪽 클릭", "tap_to_click"))
         page.add(g)
 
+        # --- sharing
+        g = Adw.PreferencesGroup(title="공유",
+                                 description="USB 디버깅(또는 무선 디버깅)이 켜져 있을 때 동작해요.")
+        g.add(self.switch_row("클립보드 공유", "태블릿에서 복사한 글자를 노트북에서 붙여넣기", "clipboard_sync"))
+        g.add(self.switch_row("스크린샷 공유", "태블릿 스크린샷을 노트북 클립보드와 사진/Galaxy Tab 폴더로",
+                              "screenshot_sync"))
+        page.add(g)
+
         # --- general
         g = Adw.PreferencesGroup(title="일반")
         auto = Adw.SwitchRow(title="로그인할 때 자동 실행", active=os.path.exists(AUTOSTART))

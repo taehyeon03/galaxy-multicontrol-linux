@@ -31,6 +31,7 @@ import usb.core
 
 import aoa
 import ble_hid
+import clip
 import config
 import keymap
 
@@ -442,6 +443,12 @@ class ShellBridge:
         x, y, w, h = strip if strip else (0, 0, 0, 0)
         self.call("SetEdge", "(siiii)", (side, x, y, w, h))
 
+    def clipboard_text(self, text):
+        self.call("SetClipboardText", "(s)", (text,))
+
+    def clipboard_image(self, path):
+        self.call("SetClipboardImage", "(s)", (path,))
+
     def state(self, state, along=-1.0, label=""):
         self.call("SetState", "(sds)", (state, float(along), label))
 
@@ -484,6 +491,20 @@ class Controller:
         self.shell = ShellBridge(lambda along: self.request("shell_enter", along),
                                  lambda: self.request("shell_sync"))
         self.update_geometry()
+        self.tablet.want.set()       # adb info + clipboard whenever a device answers (USB or wireless debugging)
+        self.clip = clip.ClipSync(self.cfg, self.tablet, self._set_text, self._set_image, log, notify)
+
+    def _set_text(self, text):
+        if self.shell.present:
+            self.shell.clipboard_text(text)
+        else:
+            clip.wl_copy_text(text)
+
+    def _set_image(self, path):
+        if self.shell.present:
+            self.shell.clipboard_image(path)
+        else:
+            clip.wl_copy_image(path)
 
     # ---- arrangement
     def update_geometry(self):
@@ -569,7 +590,6 @@ class Controller:
         self.transport = None
         if was == "usb":
             self.usb.dev = None
-            self.tablet.want.clear()
             self.last_retry = time.time()
         if self.ble is not None and self.ble.connected and was == "usb":
             self._use("ble")

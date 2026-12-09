@@ -27,7 +27,7 @@ fi
 
 echo "== 파일 복사: $DEST"
 mkdir -p "$DEST" "$BIN" "$APPS" "$ICONS"
-cp "$SRC"/{aoa.py,ble_hid.py,app.py,config.py,core.py,keymap.py} "$DEST"/
+cp "$SRC"/{aoa.py,ble_hid.py,clip.py,app.py,config.py,core.py,keymap.py} "$DEST"/
 cp "$SRC/data/$ID.svg" "$ICONS/$ID.svg"
 
 echo "== 파이썬 환경"

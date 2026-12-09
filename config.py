@@ -21,7 +21,10 @@ DEFAULTS = {
     "tap_to_click": True,
     "push_threshold": 25,
     "gain": 2.04,             # 태블릿 커서 px / HID count (측정값)
-    "wireless": True,         # BLE HID (블루투스로 태블릿 조작)
+    "wireless": True,
+    "clipboard_sync": True,   # 태블릿에서 복사 -> 노트북 클립보드 (adb 필요)
+    "screenshot_sync": True,  # 태블릿 스크린샷 -> 노트북 클립보드 + 사진 폴더
+    "screenshot_dir": "~/Pictures/Galaxy Tab",         # BLE HID (블루투스로 태블릿 조작)
 }
 
 

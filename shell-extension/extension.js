@@ -33,6 +33,12 @@ const IFACE = `
       <arg type="d" direction="in" name="along"/>
       <arg type="s" direction="in" name="label"/>
     </method>
+    <method name="SetClipboardText">
+      <arg type="s" direction="in" name="text"/>
+    </method>
+    <method name="SetClipboardImage">
+      <arg type="s" direction="in" name="path"/>
+    </method>
     <method name="Ping">
       <arg type="s" direction="out" name="version"/>
     </method>
@@ -94,6 +100,18 @@ export default class GalaxyMultiControl extends Extension {
     // ---------------------------------------------------------------- D-Bus methods
     Ping() {
         return '1';
+    }
+
+    SetClipboardText(text) {
+        St.Clipboard.get_default().set_text(St.ClipboardType.CLIPBOARD, text);
+    }
+
+    SetClipboardImage(path) {
+        const [ok, bytes] = Gio.File.new_for_path(path).load_contents(null);
+        if (!ok)
+            return;
+        const mime = path.toLowerCase().endsWith('.png') ? 'image/png' : 'image/jpeg';
+        St.Clipboard.get_default().set_content(St.ClipboardType.CLIPBOARD, mime, new GLib.Bytes(bytes));
     }
 
     SetEdge(side, x, y, w, h) {
