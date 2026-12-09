@@ -76,6 +76,12 @@ class TabletInfo:
         self.dpi = 274.6
         self.model = None
         self.adb_ok = False
+        self.serial = None           # adb serial in use (USB serial or ip:5555)
+        self.wifi_ip = None          # tablet Wi-Fi address for wireless adb
+        self.adb_wifi = True         # set from config: keep adb over Wi-Fi after the cable is unplugged
+        self.transport = "usb"       # which HID device's cursor to read
+        self.bt_addr = None          # laptop Bluetooth address (identifies our BLE HID on the tablet)
+        self._last_connect = 0.0
         self.fast = threading.Event()
         self.want = threading.Event()
         self.cache = os.path.join(os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache")),
@@ -84,14 +90,59 @@ class TabletInfo:
             with open(self.cache) as f:
                 c = json.load(f)
             self.size, self.dpi, self.model = tuple(c["size"]), c["dpi"], c.get("model")
+            self.wifi_ip = c.get("wifi_ip")
         except (OSError, ValueError, KeyError):
             pass
         if self.adb:
             threading.Thread(target=self._loop, daemon=True).start()
 
-    def _adb(self, *args, timeout=3):
-        return subprocess.run([self.adb, "shell", *args], capture_output=True, text=True,
+    def _run(self, *args, timeout=3):
+        return subprocess.run([self.adb, *args], capture_output=True, text=True,
                               timeout=timeout).stdout
+
+    def _adb(self, *args, timeout=3):
+        if not self.serial:
+            return ""
+        return self._run("-s", self.serial, "shell", *args, timeout=timeout)
+
+    # public helpers for other modules (clipboard)
+    def shell(self, cmd, timeout=4):
+        return self._adb(cmd, timeout=timeout)
+
+    def pull(self, src, dst):
+        if self.serial:
+            self._run("-s", self.serial, "pull", src, dst, timeout=30)
+
+    def _pick_serial(self):
+        """Prefer the USB connection; fall back to wireless adb (ip:5555)."""
+        devs = [l.split("\t")[0] for l in self._run("devices").splitlines()[1:]
+                if l.endswith("\tdevice")]
+        usb_s = [d for d in devs if ":" not in d and not d.startswith("adb-")]
+        net_s = [d for d in devs if d not in usb_s]
+        if usb_s:
+            self.serial = usb_s[0]
+            if self.adb_wifi:
+                self._enable_wifi_adb()
+        elif net_s:
+            self.serial = net_s[0]
+        else:
+            self.serial = None
+            if self.adb_wifi and self.wifi_ip and time.time() - self._last_connect > 10:
+                self._last_connect = time.time()
+                self._run("connect", f"{self.wifi_ip}:5555", timeout=4)
+        return self.serial
+
+    def _enable_wifi_adb(self):
+        """While on USB: note the tablet's Wi-Fi IP and make adbd also listen on TCP 5555.
+        adb over TCP still requires this laptop's adb key (authorised once over USB)."""
+        out = self._adb("ip -f inet addr show wlan0")
+        m = re.search(r"inet (\d+\.\d+\.\d+\.\d+)", out)
+        if m and m.group(1) != self.wifi_ip:
+            self.wifi_ip = m.group(1)
+            self._save()
+        if self._adb("getprop service.adb.tcp.port").strip() != "5555":
+            self._run("-s", self.serial, "tcpip", "5555", timeout=5)
+            time.sleep(2)
 
     def _static(self):
         model = self._adb("getprop", "ro.product.model").strip()
@@ -112,11 +163,10 @@ class TabletInfo:
         if not m:
             return None, None
         rot, lw, lh = int(m.group(1)), int(m.group(2)), int(m.group(3))
-        ids = re.findall(r"\n  Device (\d+): .*\n(?:    .*\n){0,10}?    SysfsRootPath:\s+\S*usb_accessory",
-                         out)
-        if not ids:
+        dev = self._our_device(out)
+        if dev is None:
             return None, (lw, lh)
-        pts = re.findall(r"(?<!\d)" + ids[-1] + r":\[touchingPointers=\[[^\]]*\], downTimeInTarget=[^,]*, "
+        pts = re.findall(r"(?<!\d)" + dev + r":\[touchingPointers=\[[^\]]*\], downTimeInTarget=[^,]*, "
                          r"hoveringPointers=\[Pointer\(id=\d+, MOUSE\) at \(([-\d.]+), ([-\d.]+)\)", out)
         if not pts:
             return None, (lw, lh)
@@ -126,16 +176,39 @@ class TabletInfo:
         lx, ly = [(px, py), (py, pw - px), (pw - px, ph - py), (ph - py, px)][rot % 4]
         return (lx, ly), (lw, lh)
 
+    def _our_device(self, out):
+        """InputReader device id of our HID mouse for the current transport."""
+        if self.transport == "usb":
+            ids = re.findall(r"\n  Device (\d+): .*\n(?:    .*\n){0,10}?    SysfsRootPath:\s+\S*usb_accessory",
+                             out)
+            return ids[-1] if ids else None
+        if not self.bt_addr:
+            return None
+        # EventHub ids carrying our Bluetooth address -> InputReader device listing them
+        hub = set(re.findall(r"\n    (\d+): .*\n(?:      .*\n){0,12}?      Identifier: [^\n]*bluetoothAddress="
+                             + re.escape(self.bt_addr.upper()), out))
+        for n, lst in re.findall(r"\n  Device (\d+): .*\n    EventHub Devices: \[([\d ]+)\]", out):
+            if hub & set(lst.split()):
+                return n
+        return None
+
     def _loop(self):
         while True:
             self.want.wait()
             try:
+                if not self.serial or not self.adb_ok:
+                    self._pick_serial()
                 if not self.adb_ok:
                     self.adb_ok = self._static()
                     if not self.adb_ok:
                         time.sleep(3)
                         continue
                 pos, size = self._query()
+                if size is None:            # device went away (cable unplugged, Wi-Fi lost)
+                    self.adb_ok = False
+                    self.serial = None
+                    time.sleep(1)
+                    continue
                 with self.lock:
                     if size and tuple(size) != tuple(self.size):
                         self.size = size
@@ -146,6 +219,7 @@ class TabletInfo:
                         self.pos, self.pos_time = pos, time.time()
             except (subprocess.SubprocessError, OSError):
                 self.adb_ok = False
+                self.serial = None
             if self.fast.is_set():
                 time.sleep(0.02)
             else:
@@ -155,7 +229,8 @@ class TabletInfo:
         try:
             os.makedirs(os.path.dirname(self.cache), exist_ok=True)
             with open(self.cache, "w") as f:
-                json.dump({"size": list(self.size), "dpi": self.dpi, "model": self.model}, f)
+                json.dump({"size": list(self.size), "dpi": self.dpi, "model": self.model,
+                           "wifi_ip": self.wifi_ip}, f)
         except OSError:
             pass
 
@@ -491,6 +566,7 @@ class Controller:
         self.shell = ShellBridge(lambda along: self.request("shell_enter", along),
                                  lambda: self.request("shell_sync"))
         self.update_geometry()
+        self.tablet.adb_wifi = self.cfg.get("adb_wifi", True)
         self.tablet.want.set()       # adb info + clipboard whenever a device answers (USB or wireless debugging)
         self.clip = clip.ClipSync(self.cfg, self.tablet, self._set_text, self._set_image, log, notify)
 
@@ -569,6 +645,9 @@ class Controller:
 
     def _use(self, kind):
         self.transport = kind
+        self.tablet.transport = kind
+        if self.ble is not None and getattr(self.ble, "address", None):
+            self.tablet.bt_addr = self.ble.address
         self.hid = self.usb if kind == "usb" else self.ble
         self.connected = True
         self.ready_at = time.time() + (0.8 if kind == "usb" else 0.0)
@@ -637,6 +716,27 @@ class Controller:
         self.fx = self.fy = self.push = 0.0
         self.held.clear()
         geo = self.geom
+        try:
+            start, t_along = self.enter_sequence(self.hid, along_px, self.transport == "ble")
+        except usb.core.USBError as ex:
+            self.link_lost(ex)
+            return
+        self.est = list(start)
+        self.tablet.set_known(*start)
+        self.seen_t = time.time()
+        self.tablet.fast.set()
+        self.shell.state("tablet", along_px, self.tablet_label())
+        log(f"태블릿으로 전환 ({geo.side}, {t_along:.0f}px)")
+
+    def enter_sequence(self, hid, along_px, slow_link=False):
+        """Put the tablet cursor on the entry edge at the matching position.
+
+        Slam far into the entry corner (clamps exactly at the screen edge), wait until
+        Android's velocity tracker forgets that motion, then one jump along the edge:
+        a lone report after idle moves exactly `gain` px per count (no acceleration).
+        BLE delivers reports in connection-interval batches, so it needs longer waits.
+        """
+        geo = self.geom
         tw, th = geo.tpx
         g = self.cfg["gain"]
         t_along = geo.to_tablet(along_px)
@@ -647,21 +747,21 @@ class Controller:
             "top": ((-B, B), (t_along, 0), (t_along, th - 1.0)),
             "bottom": ((-B, -B), (t_along, 0), (t_along, 0.0)),
         }[geo.side]
-        try:
-            for _ in range(3):
-                self.hid.mouse(*slam)
-                time.sleep(0.005)
-            time.sleep(0.12)   # let Android's velocity tracker settle -> next jump is unaccelerated
-            self.hid.mouse(int(round(jump[0] / g)), int(round(jump[1] / g)))
-        except usb.core.USBError as ex:
-            self.link_lost(ex)
-            return
-        self.est = list(start)
-        self.tablet.set_known(*start)
-        self.seen_t = time.time()
-        self.tablet.fast.set()
-        self.shell.state("tablet", along_px, self.tablet_label())
-        log(f"태블릿으로 전환 ({geo.side}, {t_along:.0f}px)")
+        reps, gap, settle = (4, 0.03, 0.4) if slow_link else (3, 0.005, 0.12)
+        for _ in range(reps):
+            hid.mouse(*slam)
+            time.sleep(gap)
+        time.sleep(settle)
+        hid.mouse(int(round(jump[0] / g)), int(round(jump[1] / g)))
+        return start, t_along
+
+    def probe(self, transport, along_px):
+        """Test hook: run the entry sequence without grabbing input; returns expected spot."""
+        hid = self.usb if transport == "usb" else self.ble
+        if hid is None:
+            return None
+        start, _ = self.enter_sequence(hid, along_px, transport == "ble")
+        return start
 
     def deactivate(self, send=True):
         if not self.active:
@@ -822,6 +922,8 @@ class Controller:
                     log("설정 다시 읽음:", self.cfg["side"], self.cfg["offset_mm"])
                 elif cmd == "quit":
                     self.deactivate()
+                    if self.ble is not None:
+                        self.ble.shutdown()
                     self.shell.state("offline")
                     self.usb.close()
                     return
@@ -858,6 +960,10 @@ class IpcHandler(socketserver.StreamRequestHandler):
         except ValueError:
             return
         cmd = req.get("cmd")
+        if cmd == "probe":
+            exp = ctl.probe(req.get("transport", "usb"), float(req.get("along", 540)))
+            self.wfile.write((json.dumps({"expected": exp}) + "\n").encode())
+            return
         if cmd in ("reload", "quit", "pair"):
             ctl.request(cmd)
             if cmd == "quit":
@@ -957,7 +1063,7 @@ def main():
         pass
     finally:
         ctl.request("quit")
-        t.join(timeout=2)
+        t.join(timeout=6)
         srv.server_close()
         try:
             os.unlink(config.SOCKET_PATH)

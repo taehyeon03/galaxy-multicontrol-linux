@@ -22,6 +22,7 @@ DEFAULTS = {
     "push_threshold": 25,
     "gain": 2.04,             # 태블릿 커서 px / HID count (측정값)
     "wireless": True,
+    "adb_wifi": True,         # 케이블 연결 때 무선 adb도 켜서 무선에서도 클립보드/정확한 위치
     "clipboard_sync": True,   # 태블릿에서 복사 -> 노트북 클립보드 (adb 필요)
     "screenshot_sync": True,  # 태블릿 스크린샷 -> 노트북 클립보드 + 사진 폴더
     "screenshot_dir": "~/Pictures/Galaxy Tab",         # BLE HID (블루투스로 태블릿 조작)
@@ -46,13 +47,13 @@ def save(cfg):
     os.replace(tmp, CONFIG_PATH)
 
 
-def ipc(cmd, timeout=1.0):
+def ipc(cmd, timeout=1.0, **args):
     """Send one command to the running daemon. Returns dict or None if not running."""
     try:
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         s.settimeout(timeout)
         s.connect(SOCKET_PATH)
-        s.sendall((json.dumps({"cmd": cmd}) + "\n").encode())
+        s.sendall((json.dumps({"cmd": cmd, **args}) + "\n").encode())
         data = b""
         while not data.endswith(b"\n"):
             chunk = s.recv(65536)

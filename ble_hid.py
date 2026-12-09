@@ -8,6 +8,9 @@ not interfere with Bluetooth mice/keyboards already connected to the laptop.
 Safety: reports need an encrypted (bonded) link, and new pairings are accepted
 only while pairing mode is on (started from the settings app, 2 minutes).
 """
+import json
+import os
+import re
 import socket
 import struct
 import threading
@@ -176,8 +179,7 @@ class Characteristic(dbus.service.Object):
 
     def notify(self, value):
         self.value = bytes(value)
-        if self.notifying:
-            self.PropertiesChanged(CHRC_IFACE, {"Value": _bytes(self.value)}, [])
+        self.PropertiesChanged(CHRC_IFACE, {"Value": _bytes(self.value)}, [])
 
 
 class Descriptor(dbus.service.Object):
@@ -266,7 +268,7 @@ class BleHid:
 
     def __init__(self, log=print, name=None):
         self.log = log
-        self.name = name or f"{socket.gethostname()[:14]} MC"
+        self.name = name or socket.gethostname()[:20]
         self.buttons = 0
         self.ready = False          # GATT app + advertising registered
         self.error = None
@@ -274,6 +276,14 @@ class BleHid:
         self.pair_until = 0.0
         self.subscribed = set()
         self.peer = None            # connected central alias
+        self.hosts_path = os.path.join(os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache")),
+                                       "galaxy-multicontrol", "ble_hosts.json")
+        try:
+            with open(self.hosts_path) as f:
+                self.hosts = set(json.load(f))      # addresses of tablets that used our HID
+        except (OSError, ValueError):
+            self.hosts = set()
+        self.connected_hosts = set()   # device paths of hosts connected right now
         self._mouse_chr = self._kb_chr = self._cc_chr = None
         self._lock = threading.Lock()
         self._pending_mouse = None
@@ -282,7 +292,7 @@ class BleHid:
     # ---- public state
     @property
     def connected(self):
-        return MOUSE_ID in self.subscribed
+        return MOUSE_ID in self.subscribed or bool(self.connected_hosts)
 
     def start_pairing(self, seconds=120):
         GLib.idle_add(self._start_pairing, seconds)
@@ -296,12 +306,16 @@ class BleHid:
             self.adapter_path = self._find_adapter()
             if not self.adapter_path:
                 raise RuntimeError("BLE 광고를 지원하는 블루투스 어댑터 없음")
+            self.address = str(dbus.Interface(self.bus.get_object(BLUEZ, self.adapter_path), PROP_IFACE)
+                               .Get("org.bluez.Adapter1", "Address"))
             self._build()
             self._register()
         except Exception as ex:      # noqa: BLE001 - report any BlueZ problem in the UI
             self.error = str(ex)
             self.log("무선(BLE) 사용 불가:", ex)
             return
+        self._fix_alias()
+        self._scan_connected()
         self.bus.add_signal_receiver(self._props_changed, dbus_interface=PROP_IFACE,
                                      signal_name="PropertiesChanged", arg0="org.bluez.Device1",
                                      path_keyword="path")
@@ -416,19 +430,102 @@ class BleHid:
             self._stop_pairing()
         return True
 
+    # ---- hosts (tablets) that connect to us
+    def _dev(self, path):
+        try:
+            return dbus.Interface(self.bus.get_object(BLUEZ, path), PROP_IFACE).GetAll("org.bluez.Device1")
+        except dbus.exceptions.DBusException:
+            return None
+
+    def _is_host(self, d):
+        """A central that uses our HID: known tablet, or a paired phone/tablet/computer."""
+        if d is None:
+            return False
+        addr = str(d.get("Address"))
+        if addr in self.hosts:
+            return True
+        # BlueZ may keep a second, unpaired object for the same tablet (connected via its
+        # random address, resolved to the identity address): accept it if that address is bonded.
+        if not (d.get("Paired") or addr in self._paired_addresses()):
+            return False
+        uuids = {str(u)[4:8] for u in d.get("UUIDs", [])}
+        if uuids & {"1812", "1124"}:          # it is itself a mouse/keyboard
+            return False
+        return str(d.get("Icon", "")) in ("phone", "computer")
+
+    def _paired_addresses(self):
+        om = dbus.Interface(self.bus.get_object(BLUEZ, "/"), OM_IFACE)
+        return {str(i["org.bluez.Device1"]["Address"]) for i in om.GetManagedObjects().values()
+                if "org.bluez.Device1" in i and i["org.bluez.Device1"].get("Paired")}
+
+    def _save_hosts(self):
+        try:
+            os.makedirs(os.path.dirname(self.hosts_path), exist_ok=True)
+            with open(self.hosts_path, "w") as f:
+                json.dump(sorted(self.hosts), f)
+        except OSError:
+            pass
+
+    def _scan_connected(self):
+        om = dbus.Interface(self.bus.get_object(BLUEZ, "/"), OM_IFACE)
+        for path, ifaces in om.GetManagedObjects().items():
+            d = ifaces.get("org.bluez.Device1")
+            if d and d.get("Connected") and self._is_host(d):
+                self._host_up(str(path), d)
+
+    def _host_up(self, path, d):
+        if path in self.connected_hosts:
+            return
+        self.connected_hosts.add(path)
+        self.peer = str(d.get("Alias"))
+        self.log("무선 호스트 연결:", self.peer)
+        # If it does not subscribe soon, re-publish the GATT app so BlueZ sends
+        # "Service Changed" and the tablet re-reads and re-subscribes our HID.
+        GLib.timeout_add(4000, self._check_subscribed, path)
+
+    def _check_subscribed(self, path):
+        """Tablet linked but its HID host did not subscribe (e.g. it connected while this
+        daemon was not running and saw no HID service, then gave up). Drop the link once:
+        Android reconnects bonded HID devices by itself and re-discovers the service."""
+        if path in self.connected_hosts and MOUSE_ID not in self.subscribed:
+            now = time.time()
+            if now - getattr(self, "_last_kick", 0) > 30:
+                self._last_kick = now
+                self.log("구독 없음 → 링크를 끊어 태블릿이 HID로 다시 연결하게 함")
+                try:
+                    dbus.Interface(self.bus.get_object(BLUEZ, path), "org.bluez.Device1").Disconnect(
+                        reply_handler=lambda: None, error_handler=lambda ex: None)
+                except dbus.exceptions.DBusException:
+                    pass
+        return False
+
     def _props_changed(self, iface, changed, invalidated, path=None):
-        if "Connected" in changed:
-            try:
-                dev = self.bus.get_object(BLUEZ, path)
-                alias = dbus.Interface(dev, PROP_IFACE).Get("org.bluez.Device1", "Alias")
-            except dbus.exceptions.DBusException:
-                alias = path
-            if changed["Connected"]:
-                self.log("BLE 연결:", alias)
-            else:
-                self.log("BLE 연결 해제:", alias)
-                if self.peer == str(alias):
+        if "Connected" not in changed:
+            return
+        d = self._dev(path)
+        alias = str(d.get("Alias")) if d else path
+        if changed["Connected"]:
+            if self._is_host(d):
+                self._host_up(str(path), d)
+        else:
+            if str(path) in self.connected_hosts:
+                self.connected_hosts.discard(str(path))
+                self.subscribed.clear()
+                self.log("무선 호스트 연결 해제:", alias)
+                if self.peer == alias:
                     self.peer = None
+
+    def _fix_alias(self):
+        """Some apps leave a machine-generated Bluetooth name behind; the tablet would show it."""
+        try:
+            props = dbus.Interface(self.bus.get_object(BLUEZ, self.adapter_path), PROP_IFACE)
+            alias = str(props.Get("org.bluez.Adapter1", "Alias"))
+            name = str(props.Get("org.bluez.Adapter1", "Name"))
+            if alias != name and re.fullmatch(r"[A-Za-z0-9+/=_-]{24,}", alias):
+                props.Set("org.bluez.Adapter1", "Alias", dbus.String(name))
+                self.log(f"블루투스 이름 복구: '{alias[:12]}…' → '{name}'")
+        except dbus.exceptions.DBusException as ex:
+            self.log("블루투스 이름 확인 실패:", ex.get_dbus_message())
 
     def _on_notify(self, chrc, on):
         rid = {id(self._kb_chr): KEYBOARD_ID, id(self._mouse_chr): MOUSE_ID,
@@ -437,6 +534,17 @@ class BleHid:
             self.subscribed.add(rid)
         else:
             self.subscribed.discard(rid)
+        if rid == MOUSE_ID and on:
+            om = dbus.Interface(self.bus.get_object(BLUEZ, "/"), OM_IFACE)
+            for path, ifaces in om.GetManagedObjects().items():
+                d = ifaces.get("org.bluez.Device1")
+                if d and d.get("Connected") and self._is_host(d) and not (
+                        {str(u)[4:8] for u in d.get("UUIDs", [])} & {"1812", "1124"}):
+                    if str(d["Address"]) not in self.hosts:
+                        self.hosts.add(str(d["Address"]))
+                        self._save_hosts()
+                    self.connected_hosts.add(str(path))
+                    self.peer = str(d.get("Alias"))
         if rid == MOUSE_ID:
             self.log("BLE HID 구독" if on else "BLE HID 구독 해제")
             if on and self.pairing:
@@ -450,6 +558,29 @@ class BleHid:
     def _emit(chrc, report):
         chrc.notify(report)
         return False
+
+    def shutdown(self, timeout=3.0):
+        """Before exiting: stop advertising and drop tablet links, so the tablet never
+        connects to (or re-reads) a GATT database without our HID service. Android drops
+        a bonded HID device that it once found without the HID service."""
+        if not self.ready:
+            return
+        done = threading.Event()
+
+        def work():
+            try:
+                self._adv_mgr.UnregisterAdvertisement(self.adv.path)
+            except dbus.exceptions.DBusException:
+                pass
+            for path in list(self.connected_hosts):
+                try:
+                    dbus.Interface(self.bus.get_object(BLUEZ, path), "org.bluez.Device1").Disconnect(timeout=2)
+                except dbus.exceptions.DBusException:
+                    pass
+            done.set()
+            return False
+        GLib.idle_add(work)
+        done.wait(timeout)
 
     def open(self):
         pass

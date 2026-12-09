@@ -58,7 +58,9 @@ export default class GalaxyMultiControl extends Extension {
         this._pressure = null;
         this._barrier = null;
         this._chip = null;
-        this._cursorTracker = global.backend.get_cursor_tracker();
+        // GNOME 47+: backend.get_cursor_tracker(); GNOME 45/46: CursorTracker.get_for_display()
+        this._cursorTracker = global.backend.get_cursor_tracker?.() ??
+            Meta.CursorTracker.get_for_display(global.display);
 
         this._glow = new St.Widget({reactive: false, opacity: 0, visible: false});
         Main.layoutManager.uiGroup.add_child(this._glow);

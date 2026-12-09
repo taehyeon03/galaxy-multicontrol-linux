@@ -64,8 +64,7 @@ class ClipSync:
             threading.Thread(target=self._loop, daemon=True).start()
 
     def _sh(self, cmd, timeout=4):
-        return subprocess.run([self.adb, "shell", cmd], capture_output=True, text=True,
-                              timeout=timeout).stdout
+        return self.tablet.shell(cmd, timeout=timeout)
 
     def _call(self, code):
         return self._sh(f"service call clipboard {code} s16 com.android.shell s16 '' i32 0 i32 0")
@@ -120,7 +119,7 @@ class ClipSync:
         os.makedirs(dest_dir, exist_ok=True)
         local = os.path.join(dest_dir, os.path.basename(path))
         time.sleep(0.8)      # let the tablet finish writing the file
-        subprocess.run([self.adb, "pull", path, local], capture_output=True, timeout=30)
+        self.tablet.pull(path, local)
         if not os.path.exists(local):
             return
         png = self._to_png(local)
