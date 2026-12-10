@@ -205,14 +205,15 @@ export default class GalaxyMultiControl extends Extension {
     }
 
     // ---------------------------------------------------------------- visuals
-    _layoutGlow() {
+    _layoutGlow(rgb = '192, 97, 203') {
         const e = this._edge;
         if (!e) {
             this._glow.visible = false;
             return;
         }
-        const purple = 'rgba(192, 97, 203, 0.95)';
-        const clear = 'rgba(192, 97, 203, 0)';
+        // purple: tablet has control; blue: control came back to the laptop
+        const purple = `rgba(${rgb}, 0.95)`;
+        const clear = `rgba(${rgb}, 0)`;
         let x, y, w, h, style;
         if (e.side === 'right') {
             [x, y, w, h] = [e.x + 1 - GLOW, e.y, GLOW, e.h];
@@ -237,6 +238,7 @@ export default class GalaxyMultiControl extends Extension {
         g.remove_all_transitions();
         Main.layoutManager.uiGroup.set_child_above_sibling(g, null);
         if (on) {
+            this._layoutGlow();
             g.visible = true;
             g.opacity = 0;
             g.ease({
@@ -244,11 +246,18 @@ export default class GalaxyMultiControl extends Extension {
                 onComplete: () => g.ease({opacity: 120, duration: 500, mode: Clutter.AnimationMode.EASE_IN_OUT_QUAD}),
             });
         } else {
+            // blue flash on the shared edge, then fade out
+            this._layoutGlow('98, 160, 234');
+            g.visible = true;
             g.ease({
-                opacity: 0, duration: 350, mode: Clutter.AnimationMode.EASE_OUT_QUAD,
-                onComplete: () => {
-                    g.visible = false;
-                },
+                opacity: 255, duration: 150, mode: Clutter.AnimationMode.EASE_OUT_QUAD,
+                onComplete: () => g.ease({
+                    opacity: 0, duration: 650, delay: 250, mode: Clutter.AnimationMode.EASE_IN_QUAD,
+                    onComplete: () => {
+                        g.visible = false;
+                        this._layoutGlow();
+                    },
+                }),
             });
         }
     }

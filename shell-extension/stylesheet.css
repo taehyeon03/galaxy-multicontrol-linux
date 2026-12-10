@@ -10,8 +10,14 @@
   border: 1px solid rgba(255, 255, 255, 0.12);
 }
 .gmc-chip-icon { icon-size: 20px; }
-.gmc-chip.gmc-to-tablet { border-color: #c061cb; }
-.gmc-chip.gmc-to-laptop { border-color: #62a0ea; }
+.gmc-chip.gmc-to-tablet {
+  background-color: rgba(129, 61, 156, 0.94);
+  border-color: #dc8add;
+}
+.gmc-chip.gmc-to-laptop {
+  background-color: rgba(28, 113, 216, 0.94);
+  border-color: #99c1f1;
+}
 .gmc-panel-icon { icon-size: 16px; }
 .gmc-panel-active .gmc-panel-icon { color: #dc8add; }
 .gmc-panel-off .gmc-panel-icon { color: rgba(255, 255, 255, 0.45); }
