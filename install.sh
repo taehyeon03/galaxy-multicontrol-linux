@@ -84,7 +84,9 @@ AUTO
 
 # restart a running daemon so it picks up the new code
 "$DEST/venv/bin/python" -c "import sys; sys.path.insert(0,'$DEST'); import config; config.ipc('quit')" || true
-sleep 1
+# wait for the old daemon to exit: a late "offline" from it would disable the new one's edge
+for _ in $(seq 20); do pgrep -f "galaxy-multicontrol/app.py --daemon" >/dev/null || break; sleep 0.5; done
+pkill -f "galaxy-multicontrol/app.py --daemon" 2>/dev/null || true
 mkdir -p "$HOME/.cache/galaxy-multicontrol"
 setsid "$BIN/galaxy-multicontrol" --daemon >>"$HOME/.cache/galaxy-multicontrol/daemon.log" 2>&1 < /dev/null &
 echo "완료. 앱 목록에서 'Galaxy Multi Control'을 실행하세요."

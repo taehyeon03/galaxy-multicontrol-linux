@@ -597,9 +597,10 @@ class Controller:
         return "Galaxy Tab" if m.startswith(("SM-X", "SM-T", "SM-P")) else "태블릿"
 
     def shell_sync(self):
-        self.shell.edge(self.geom.side, self.geom.strip())
+        # state first: the extension builds no barrier while its state is "offline"
         st = "tablet" if self.active else "idle" if self.connected else "disconnected"
         self.shell.state(st, -1.0, self.tablet_label())
+        self.shell.edge(self.geom.side, self.geom.strip())
 
     def status(self):
         _, _, tpx = self.tablet.get()
@@ -889,7 +890,7 @@ class Controller:
     # ---- main loop (input thread)
     def run(self):
         self.scan()
-        last_geom = 0.0
+        last_geom = last_sync = 0.0
         while True:
             self.try_connect()
             now = time.time()
@@ -898,6 +899,11 @@ class Controller:
             if now - last_geom > 1:
                 last_geom = now
                 self.update_geometry()
+            # re-send edge and state now and then: the extension loses them when GNOME
+            # re-enables it (unlock) or another daemon instance said "offline"
+            if self.shell.present and not self.active and now - last_sync > 20:
+                last_sync = now
+                self.shell_sync()
             with self.cmd_lock:
                 cmds, self.cmds = self.cmds, []
             for cmd, args in cmds:
@@ -911,6 +917,9 @@ class Controller:
                     self.shell_sync()
                 elif cmd == "leave":
                     self.edge_inside = False
+                elif cmd == "home":         # give control back to the laptop
+                    if self.active:
+                        self.deactivate()
                 elif cmd == "pair":
                     if self.ble is not None:
                         self.ble.start_pairing(120)
@@ -964,7 +973,7 @@ class IpcHandler(socketserver.StreamRequestHandler):
             exp = ctl.probe(req.get("transport", "usb"), float(req.get("along", 540)))
             self.wfile.write((json.dumps({"expected": exp}) + "\n").encode())
             return
-        if cmd in ("reload", "quit", "pair"):
+        if cmd in ("reload", "quit", "pair", "home"):
             ctl.request(cmd)
             if cmd == "quit":
                 self.server.ui.quit_soon()

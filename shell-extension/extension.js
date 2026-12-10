@@ -128,6 +128,8 @@ export default class GalaxyMultiControl extends Extension {
         if (label)
             this._label = label;
         this._updateIndicator();
+        if ((prev === 'offline') !== (state === 'offline'))
+            this._rebuildBarrier();     // no barrier while the daemon is offline
 
         if (state === 'tablet' && prev !== 'tablet') {
             this._cursorTracker.set_pointer_visible(false);
