@@ -1,8 +1,10 @@
 """Clipboard sharing over adb (USB debugging or wireless debugging):
 
 * text copied on the tablet lands in the laptop clipboard
-* text copied on the laptop is put in the tablet clipboard when control moves
-  to the tablet (android/ClipSet.java, run with app_process: nothing installed)
+* text or an image copied on the laptop is put in the tablet clipboard when
+  control moves to the tablet (android/ClipSet.java, run with app_process:
+  nothing installed). Images go through MediaStore (Pictures/Laptop, only the
+  latest one is kept) so apps can read the content:// URI in the clip.
 * a screenshot taken on the tablet is saved to ~/Pictures/Galaxy Tab and put
   in the laptop clipboard as an image
 
@@ -22,6 +24,9 @@ SCREENSHOT_DIRS = ["/sdcard/DCIM/Screenshots", "/sdcard/Pictures/Screenshots"]
 HELPER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "android", "gmc-clip.dex")
 HELPER_ON_TABLET = "/data/local/tmp/gmc-clip.dex"
 MAX_PUSH = 256 * 1024         # bytes of laptop text sent to the tablet
+MAX_IMAGE = 30 * 1024 * 1024  # bytes of a laptop image sent to the tablet
+IMAGE_TYPES = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/gif": "gif"}
+MEDIA = "content://media/external/images/media"
 GET_CLIP, GET_DESC = 4, 5     # IClipboard transaction codes (getPrimaryClip, getPrimaryClipDescription)
 
 
@@ -64,13 +69,16 @@ def clip_text(parcel):
 
 
 class ClipSync:
-    def __init__(self, cfg, tablet, set_text, set_image, log, notify):
+    def __init__(self, cfg, tablet, set_text, set_image, log, notify, get_laptop=None):
         self.cfg, self.tablet = cfg, tablet
+        self.get_laptop = get_laptop     # extension reader; wl-paste when it can't answer
         self.set_text, self.set_image = set_text, set_image
         self.log, self.notify = log, notify
         self.adb = shutil.which("adb")
         self.last_desc = None
         self.last_text = None      # last text seen on either side (echo guard)
+        self.last_image = None     # sha1 of the last image seen on either side
+        self.skip_desc = False     # next tablet clip change is our own push
         self.helper_serial = None  # tablet that has the current helper dex
         self.push_lock = threading.Lock()
         self.seen_shots = None
@@ -106,7 +114,8 @@ class ClipSync:
         if desc == self.last_desc:
             return
         self.last_desc = desc
-        if first:            # don't overwrite the laptop clipboard on startup
+        if first or self.skip_desc:   # startup, or the clip we just pushed
+            self.skip_desc = False
             return
         text = clip_text(parcel_bytes(self._call(GET_CLIP)))
         if text and text != self.last_text:
@@ -125,25 +134,67 @@ class ClipSync:
         if not self.push_lock.acquire(blocking=False):
             return
         try:
-            text = wl_paste_text()
-            if not text or text == self.last_text or len(text.encode()) > MAX_PUSH:
-                return
-            serial = self.tablet.serial
-            if self.helper_serial != serial:
-                self.tablet.push(HELPER, HELPER_ON_TABLET)
-                self.helper_serial = serial
-            self.last_text = text           # the tablet poll will see it: don't copy it back
-            out = self.tablet.shell_input(
-                f"CLASSPATH={HELPER_ON_TABLET} app_process / ClipSet laptop", text.encode(), timeout=20)
-            if out.startswith("ok"):
-                self.log(f"노트북 클립보드 → 태블릿 ({len(text)}자)")
-            else:
-                self.helper_serial = None
-                self.log("태블릿 클립보드 쓰기 실패:", out.strip()[-200:])
+            kind, data = self._laptop_clip()
+            if kind == "text":
+                if data and data != self.last_text and len(data.encode()) <= MAX_PUSH:
+                    self._text_to_tablet(data)
+            elif kind:
+                if len(data) <= MAX_IMAGE and hashlib.sha1(data).hexdigest() != self.last_image:
+                    self._image_to_tablet(kind, data)
         except (subprocess.SubprocessError, OSError) as ex:
             self.log("태블릿 클립보드 쓰기 오류:", ex)
         finally:
             self.push_lock.release()
+
+    def _laptop_clip(self):
+        got = self.get_laptop() if self.get_laptop else None
+        if got is None:
+            return wl_paste()
+        kind, data = got
+        if kind and kind != "text":
+            with open(data, "rb") as f:
+                data = f.read()
+            if kind not in IMAGE_TYPES:
+                return None, None
+        return (kind or None), data
+
+    def _helper(self, args, data=b"", timeout=20):
+        serial = self.tablet.serial
+        if self.helper_serial != serial:
+            self.tablet.push(HELPER, HELPER_ON_TABLET)
+            self.helper_serial = serial
+        self.skip_desc = True               # the tablet poll will see it: don't copy it back
+        out = self.tablet.shell_input(
+            f"CLASSPATH={HELPER_ON_TABLET} app_process / ClipSet '' {args}", data, timeout=timeout)
+        if not out.startswith("ok"):
+            self.skip_desc = False
+            self.helper_serial = None
+            self.log("태블릿 클립보드 쓰기 실패:", out.strip()[-200:])
+        return out.startswith("ok")
+
+    def _text_to_tablet(self, text):
+        self.last_text = text
+        if self._helper("", text.encode()):
+            self.log(f"노트북 클립보드 → 태블릿 ({len(text)}자)")
+
+    def _image_to_tablet(self, mime, data):
+        self.last_image = hashlib.sha1(data).hexdigest()
+        name = f"laptop-{time.strftime('%Y%m%d-%H%M%S')}.{IMAGE_TYPES[mime]}"
+        self._sh(f"content insert --uri {MEDIA} --bind _display_name:s:{name} "
+                 f"--bind mime_type:s:{mime} --bind relative_path:s:Pictures/Laptop/", timeout=20)
+        row = self._sh(f"content query --uri {MEDIA} --projection _id "
+                       f"--where \"_display_name='{name}'\"", timeout=20)
+        m = re.search(r"_id=(\d+)", row)
+        if not m:
+            self.log("태블릿에 이미지 저장 실패:", row.strip()[-200:])
+            return
+        uri = f"{MEDIA}/{m.group(1)}"
+        self.tablet.shell_input(f"content write --uri {uri}", data, timeout=120)
+        if self._helper(f"{uri} {mime}"):
+            # keep only this one in Pictures/Laptop
+            self._sh(f"content delete --uri {MEDIA} --where \"relative_path='Pictures/Laptop/' "
+                     f"AND _display_name LIKE 'laptop-%' AND _id!={m.group(1)}\"", timeout=20)
+            self.log(f"노트북 이미지 → 태블릿 클립보드 ({max(1, len(data) // 1024)} KB)")
 
     # ---- screenshots
     def _poll_shots(self):
@@ -167,6 +218,8 @@ class ClipSync:
         if not os.path.exists(local):
             return
         png = self._to_png(local)
+        with open(png, "rb") as f:
+            self.last_image = hashlib.sha1(f.read()).hexdigest()   # don't send it back
         self.set_image(png)
         self.log("태블릿 스크린샷 → 노트북:", local)
         self.notify("태블릿 스크린샷을 클립보드에 복사함")
@@ -186,19 +239,23 @@ class ClipSync:
             return path
 
 
-def wl_paste_text():
-    """Laptop clipboard as text, or None (no text in it, or no wl-paste)."""
+def wl_paste():
+    """Laptop clipboard: ("text", str), (image mime, bytes) or (None, None).
+    Text wins when both are offered (e.g. a copied cell with a picture rendering)."""
     if not shutil.which("wl-paste"):
-        return None
-    types = subprocess.run(["wl-paste", "--list-types"], capture_output=True, timeout=3).stdout.decode()
-    if not any(t.startswith("text/plain") or t in ("UTF8_STRING", "STRING", "TEXT")
-               for t in types.split()):
-        return None
-    r = subprocess.run(["wl-paste", "--no-newline", "--type", "text/plain;charset=utf-8"],
-                       capture_output=True, timeout=3)
-    if r.returncode != 0:
-        r = subprocess.run(["wl-paste", "--no-newline", "--type", "text"], capture_output=True, timeout=3)
-    return r.stdout.decode(errors="replace") if r.returncode == 0 else None
+        return None, None
+    types = subprocess.run(["wl-paste", "--list-types"], capture_output=True, timeout=10).stdout.decode().split()
+    if any(t.startswith("text/plain") or t in ("UTF8_STRING", "STRING", "TEXT") for t in types):
+        r = subprocess.run(["wl-paste", "--no-newline", "--type", "text/plain;charset=utf-8"],
+                           capture_output=True, timeout=3)
+        if r.returncode != 0:
+            r = subprocess.run(["wl-paste", "--no-newline", "--type", "text"], capture_output=True, timeout=3)
+        return ("text", r.stdout.decode(errors="replace")) if r.returncode == 0 else (None, None)
+    for mime in IMAGE_TYPES:
+        if mime in types:
+            r = subprocess.run(["wl-paste", "--type", mime], capture_output=True, timeout=10)
+            return (mime, r.stdout) if r.returncode == 0 and r.stdout else (None, None)
+    return None, None
 
 
 def wl_copy_text(text):

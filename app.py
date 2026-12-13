@@ -289,7 +289,7 @@ class Window(Adw.ApplicationWindow):
         # --- sharing
         g = Adw.PreferencesGroup(title="공유",
                                  description="USB 디버깅(또는 무선 디버깅)이 켜져 있을 때 동작해요.")
-        g.add(self.switch_row("클립보드 공유", "태블릿↔노트북 복사한 글자 공유 (노트북 것은 태블릿으로 넘어갈 때 전달)", "clipboard_sync"))
+        g.add(self.switch_row("클립보드 공유", "태블릿↔노트북 복사한 글자 공유, 노트북 이미지도 태블릿으로 (넘어갈 때 전달)", "clipboard_sync"))
         g.add(self.switch_row("스크린샷 공유", "태블릿 스크린샷을 노트북 클립보드와 사진/Galaxy Tab 폴더로",
                               "screenshot_sync"))
         page.add(g)

@@ -39,6 +39,10 @@ const IFACE = `
     <method name="SetClipboardImage">
       <arg type="s" direction="in" name="path"/>
     </method>
+    <method name="GetClipboard">
+      <arg type="s" direction="out" name="kind"/>
+      <arg type="s" direction="out" name="data"/>
+    </method>
     <method name="Ping">
       <arg type="s" direction="out" name="version"/>
     </method>
@@ -49,6 +53,7 @@ const IFACE = `
 </node>`;
 
 const GLOW = 40;   // px, width of the edge glow
+const IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'];
 
 export default class GalaxyMultiControl extends Extension {
     enable() {
@@ -106,6 +111,39 @@ export default class GalaxyMultiControl extends Extension {
 
     SetClipboardText(text) {
         St.Clipboard.get_default().set_text(St.ClipboardType.CLIPBOARD, text);
+    }
+
+    // Laptop clipboard for the daemon (sent to the tablet on switch):
+    // ('text', text), (image mime, path of a file holding it) or ('', '').
+    // wl-paste can stall on GNOME, the shell reads its own clipboard directly.
+    GetClipboardAsync(params, invocation) {
+        const clip = St.Clipboard.get_default();
+        const CB = St.ClipboardType.CLIPBOARD;
+        const types = clip.get_mimetypes(CB) ?? [];
+        if (types.some(t => t.startsWith('text/plain') || t === 'UTF8_STRING' || t === 'STRING')) {
+            clip.get_text(CB, (_c, text) =>
+                invocation.return_value(new GLib.Variant('(ss)', ['text', text ?? ''])));
+            return;
+        }
+        const mime = IMAGE_TYPES.find(m => types.includes(m));
+        if (!mime) {
+            invocation.return_value(new GLib.Variant('(ss)', ['', '']));
+            return;
+        }
+        clip.get_content(CB, mime, (_c, bytes) => {
+            let result = ['', ''];
+            try {
+                if (bytes && bytes.get_size() > 0) {
+                    const path = GLib.build_filenamev([GLib.get_user_runtime_dir(), 'galaxy-mc-laptop-clip']);
+                    Gio.File.new_for_path(path).replace_contents(bytes.toArray(), null, false,
+                        Gio.FileCreateFlags.PRIVATE | Gio.FileCreateFlags.REPLACE_DESTINATION, null);
+                    result = [mime, path];
+                }
+            } catch (e) {
+                logError(e, 'Galaxy Multi Control: clipboard image');
+            }
+            invocation.return_value(new GLib.Variant('(ss)', result));
+        });
     }
 
     SetClipboardImage(path) {

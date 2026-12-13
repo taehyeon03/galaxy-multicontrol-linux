@@ -8,11 +8,13 @@ Works like Samsung Multi Control, without any app on the tablet.
 Not affiliated with or endorsed by Samsung. "Galaxy" names the target device only.
 
 Also shares the clipboard (needs USB debugging or wireless debugging): text copied
-on the tablet is pasteable on the laptop, text copied on the laptop is put in the
-tablet clipboard when the pointer moves to the tablet, and tablet screenshots go to
-the laptop clipboard and `~/Pictures/Galaxy Tab`. Laptop → tablet runs a small
-helper (`android/gmc-clip.dex`, source `android/ClipSet.java`) with `app_process`
-over adb; nothing is installed on the tablet.
+on the tablet is pasteable on the laptop, text or an image copied on the laptop is
+put in the tablet clipboard when the pointer moves to the tablet, and tablet
+screenshots go to the laptop clipboard and `~/Pictures/Galaxy Tab`. Laptop → tablet
+runs a small helper (`android/gmc-clip.dex`, source `android/ClipSet.java`) with
+`app_process` over adb; nothing is installed on the tablet. A laptop image is saved
+on the tablet as `Pictures/Laptop/laptop-*.png` (only the latest is kept) so apps
+can paste it.
 
 | Connection | Tablet side | How |
 |---|---|---|
@@ -61,7 +63,7 @@ cd galaxy-multicontrol
 | `core.py` | background daemon: input capture (evdev), edge logic, switching, IPC |
 | `aoa.py` | USB transport (AOA v2 HID) |
 | `ble_hid.py` | Bluetooth transport (BLE HID over GATT via BlueZ D-Bus) |
-| `clip.py` | clipboard text both ways, tablet screenshots → laptop (adb) |
+| `clip.py` | clipboard text both ways, laptop images → tablet, tablet screenshots → laptop (adb) |
 | `android/` | `ClipSet.java` sets the tablet clipboard; `build.sh` rebuilds the checked-in `gmc-clip.dex` |
 | `keymap.py` | Linux key codes → HID usages |
 | `app.py` | settings app (GTK4 + libadwaita); `app.py --daemon` runs the daemon |

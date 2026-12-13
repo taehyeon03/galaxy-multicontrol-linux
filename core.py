@@ -532,6 +532,19 @@ class ShellBridge:
         self.conn.call(self.NAME, self.PATH, self.NAME, method, GLib.Variant(sig, args), None,
                        Gio.DBusCallFlags.NO_AUTO_START, 1000, None, None, None)
 
+    def clipboard(self):
+        """Laptop clipboard through the extension: (kind, data) or None if it can't tell
+        (no extension, or an older one without GetClipboard)."""
+        if not (self.present and self.conn):
+            return None
+        try:
+            r = self.conn.call_sync(self.NAME, self.PATH, self.NAME, "GetClipboard", None,
+                                    GLib.VariantType("(ss)"), Gio.DBusCallFlags.NO_AUTO_START,
+                                    5000, None)
+        except GLib.Error:
+            return None
+        return r.unpack()
+
     def edge(self, side, strip):
         x, y, w, h = strip if strip else (0, 0, 0, 0)
         self.call("SetEdge", "(siiii)", (side, x, y, w, h))
@@ -586,7 +599,8 @@ class Controller:
         self.update_geometry()
         self.tablet.adb_wifi = self.cfg.get("adb_wifi", True)
         self.tablet.want.set()       # adb info + clipboard whenever a device answers (USB or wireless debugging)
-        self.clip = clip.ClipSync(self.cfg, self.tablet, self._set_text, self._set_image, log, notify)
+        self.clip = clip.ClipSync(self.cfg, self.tablet, self._set_text, self._set_image, log, notify,
+                                  self.shell.clipboard)
 
     def _set_text(self, text):
         if self.shell.present:

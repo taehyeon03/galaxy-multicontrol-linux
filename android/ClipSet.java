@@ -1,8 +1,12 @@
-// Sets the tablet clipboard from stdin (UTF-8 text). Runs as the adb shell user
-// through app_process, so nothing is installed on the tablet:
-//   CLASSPATH=/data/local/tmp/gmc-clip.dex app_process / ClipSet < text
+// Sets the tablet clipboard. Runs as the adb shell user through app_process, so
+// nothing is installed on the tablet:
+//   CLASSPATH=/data/local/tmp/gmc-clip.dex app_process / ClipSet LABEL < text
+//   CLASSPATH=/data/local/tmp/gmc-clip.dex app_process / ClipSet LABEL URI MIME
+// (the second form puts a content:// URI, e.g. an image in MediaStore, in the clip)
 // Build: android/build.sh (javac + d8 against the SDK android.jar).
 import android.content.ClipData;
+import android.content.ClipDescription;
+import android.net.Uri;
 import android.os.IBinder;
 
 import java.io.ByteArrayOutputStream;
@@ -11,17 +15,35 @@ import java.lang.reflect.Method;
 
 public class ClipSet {
     public static void main(String[] args) throws Exception {
+        String label = args.length > 0 ? args[0] : "laptop";
+        ClipData clip;
+        String what;
+        if (args.length >= 3) {
+            clip = new ClipData(new ClipDescription(label, new String[]{args[2]}),
+                    new ClipData.Item(Uri.parse(args[1])));
+            what = args[1];
+        } else {
+            String text = readStdin();
+            clip = ClipData.newPlainText(label, text);
+            what = String.valueOf(text.length());
+        }
+        setClip(clip);
+        System.out.println("ok " + what);
+    }
+
+    static String readStdin() throws Exception {
         InputStream in = System.in;
         ByteArrayOutputStream bos = new ByteArrayOutputStream();
         byte[] buf = new byte[8192];
         for (int n; (n = in.read(buf)) > 0; ) bos.write(buf, 0, n);
-        String text = new String(bos.toByteArray(), "UTF-8");
+        return new String(bos.toByteArray(), "UTF-8");
+    }
 
+    static void setClip(ClipData clip) throws Exception {
         IBinder binder = (IBinder) Class.forName("android.os.ServiceManager")
                 .getMethod("getService", String.class).invoke(null, "clipboard");
         Object cb = Class.forName("android.content.IClipboard$Stub")
                 .getMethod("asInterface", IBinder.class).invoke(null, binder);
-        ClipData clip = ClipData.newPlainText(args.length > 0 ? args[0] : "laptop", text);
 
         // setPrimaryClip's signature differs between releases:
         // (ClipData, String pkg[, String attributionTag], int userId[, int deviceId])
@@ -40,6 +62,5 @@ public class ClipSet {
             else if (types[i] == int.class) call[i] = 0;
         }
         best.invoke(cb, call);
-        System.out.println("ok " + text.length());
     }
 }
