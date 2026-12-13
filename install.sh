@@ -15,6 +15,7 @@ missing=()
 /usr/bin/python3 -c "import tkinter" 2>/dev/null || missing+=(python3-tk)
 /usr/bin/python3 -c "import venv, ensurepip" 2>/dev/null || missing+=(python3-venv)
 command -v adb >/dev/null || missing+=(adb)
+command -v wl-paste >/dev/null || missing+=(wl-clipboard)
 if [ ${#missing[@]} -gt 0 ]; then
   echo "설치 필요: ${missing[*]}"
   sudo apt-get install -y "${missing[@]}"
@@ -28,6 +29,7 @@ fi
 echo "== 파일 복사: $DEST"
 mkdir -p "$DEST" "$BIN" "$APPS" "$ICONS"
 cp "$SRC"/{aoa.py,ble_hid.py,clip.py,app.py,config.py,core.py,keymap.py} "$DEST"/
+mkdir -p "$DEST/android" && cp "$SRC/android/gmc-clip.dex" "$DEST/android/"
 cp "$SRC/data/$ID.svg" "$ICONS/$ID.svg"
 
 echo "== 파이썬 환경"

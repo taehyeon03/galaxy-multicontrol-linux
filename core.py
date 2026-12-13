@@ -109,6 +109,17 @@ class TabletInfo:
     def shell(self, cmd, timeout=4):
         return self._adb(cmd, timeout=timeout)
 
+    def push(self, src, dst):
+        if self.serial:
+            self._run("-s", self.serial, "push", src, dst, timeout=30)
+
+    def shell_input(self, cmd, data, timeout=10):
+        """Run a shell command on the tablet with `data` (bytes) on its stdin."""
+        if not self.serial:
+            return ""
+        return subprocess.run([self.adb, "-s", self.serial, "shell", cmd], input=data,
+                              capture_output=True, timeout=timeout).stdout.decode(errors="replace")
+
     def pull(self, src, dst):
         if self.serial:
             self._run("-s", self.serial, "pull", src, dst, timeout=30)
@@ -144,11 +155,18 @@ class TabletInfo:
             self._run("-s", self.serial, "tcpip", "5555", timeout=5)
             time.sleep(2)
 
+    def _slow(self):
+        """Timeout for big dumpsys output: wireless adb can be much slower than USB."""
+        return 12 if self.serial and (":" in self.serial or self.serial.startswith("adb-")) else 3
+
     def _static(self):
         model = self._adb("getprop", "ro.product.model").strip()
         if not model:
             return False
-        out = self._adb("dumpsys", "display")
+        try:        # dumpsys display can take >10 s on the tablet; the dpi is only a refinement
+            out = self._adb("dumpsys display | grep -m1 -o 'xDpi=[0-9.]*'", timeout=20)
+        except subprocess.TimeoutExpired:
+            out = ""
         m = re.search(r"xDpi=([\d.]+)", out)
         with self.lock:
             self.model = model
@@ -157,7 +175,7 @@ class TabletInfo:
         return True
 
     def _query(self):
-        out = self._adb("dumpsys", "input")
+        out = self._adb("dumpsys", "input", timeout=self._slow())
         m = re.search(r"orientation=(\d), logicalFrame=\[[^\]]*\], physicalFrame=\[[^\]]*\], "
                       r"deviceSize=\[(\d+), (\d+)\]", out)
         if not m:
@@ -712,6 +730,7 @@ class Controller:
         if time.time() < self.ready_at:
             time.sleep(max(0.0, self.ready_at - time.time()))
         self.active = True
+        self.clip.to_tablet()        # laptop copy -> tablet clipboard, in the background
         for _, d, _ in self.devices.values():
             self._grab(d, True)
         self.fx = self.fy = self.push = 0.0

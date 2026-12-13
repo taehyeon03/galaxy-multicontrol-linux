@@ -23,7 +23,7 @@ DEFAULTS = {
     "gain": 2.04,             # 태블릿 커서 px / HID count (측정값)
     "wireless": True,
     "adb_wifi": True,         # 케이블 연결 때 무선 adb도 켜서 무선에서도 클립보드/정확한 위치
-    "clipboard_sync": True,   # 태블릿에서 복사 -> 노트북 클립보드 (adb 필요)
+    "clipboard_sync": True,   # 클립보드 양방향 공유 (adb 필요)
     "screenshot_sync": True,  # 태블릿 스크린샷 -> 노트북 클립보드 + 사진 폴더
     "screenshot_dir": "~/Pictures/Galaxy Tab",         # BLE HID (블루투스로 태블릿 조작)
 }
