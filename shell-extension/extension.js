@@ -245,7 +245,13 @@ export default class GalaxyMultiControl extends Extension {
             g.opacity = 0;
             g.ease({
                 opacity: 255, duration: 180, mode: Clutter.AnimationMode.EASE_OUT_QUAD,
-                onComplete: () => g.ease({opacity: 120, duration: 500, mode: Clutter.AnimationMode.EASE_IN_OUT_QUAD}),
+                // stay visible ~3 s in total, then fade away so it does not get in the way
+                onComplete: () => g.ease({
+                    opacity: 0, duration: 600, delay: 2200, mode: Clutter.AnimationMode.EASE_IN_QUAD,
+                    onComplete: () => {
+                        g.visible = false;
+                    },
+                }),
             });
         } else {
             // blue flash on the shared edge, then fade out
