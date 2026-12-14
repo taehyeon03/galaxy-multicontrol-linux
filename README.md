@@ -41,6 +41,9 @@ of the laptop instead (USB debugging needed once; then a cable or Wi-Fi):
   browser is in front, the tablet is awake and unlocked, and the page has not been full
   screen yet: leave full screen yourself and it stays that way. Turning the mode off
   closes full screen and goes back to the tablet's home screen.
+- **Turning it off**: the 끄기 / 켜기 button in the settings app's 확장 화면 row, or
+  GNOME's own orange "stop screen sharing" button in the top bar: either one switches
+  the mode back to tablet control and it stays off (the stream is not restarted).
 - The page decodes with WebCodecs in software: Android hardware decoders hold a
   frame back. `h264sps.py` also marks the stream as having no frame reordering
   (SPS VUI bitstream_restriction), so no decoder waits for later frames.
@@ -50,7 +53,7 @@ of the laptop instead (USB debugging needed once; then a cable or Wi-Fi):
   back in and it returns to USB. After the tablet restarts, plug the cable once again.
   On a slow Wi-Fi pick the 1280x800 resolution in the settings app.
 - Settings app → **확장 화면** group: state (USB / Wi-Fi, full screen, live delay),
-  a "태블릿에서 열기" button, resolution, picture quality, tablet decoding
+  on/off, a "태블릿에서 열기" button, resolution, picture quality, tablet decoding
   (software: least delay; hardware: saves battery), automatic open, automatic full
   screen, and delay figures on the tablet. Changing a setting restarts the stream; the
   page on the tablet stays and reconnects.

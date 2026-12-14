@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 
 import gi
 
@@ -276,9 +277,16 @@ class Window(Adw.ApplicationWindow):
         def mode_changed(r, _):
             m = self.MODES[r.get_selected()]
             r.set_subtitle(m[2])
+            if self.mode_syncing:            # the daemon changed it: nothing to save
+                return
             self.cfg["mode"] = m[0]
+            self.mode_set_at = time.time()
             self.save_soon(0)
+            self.update_display_toggle()
+        self.mode_syncing = False
+        self.mode_set_at = 0.0
         mode.connect("notify::selected", mode_changed)
+        self.mode_row = mode
         g.add(mode)
         page.add(g)
 
@@ -294,6 +302,10 @@ class Window(Adw.ApplicationWindow):
         self.disp_btn.connect("clicked", lambda b: (config.ipc("display_open"),
                                                     GLib.timeout_add(1500, self.refresh)))
         self.disp_row.add_suffix(self.disp_btn)
+        # on/off right here (also: "stop screen sharing" in the GNOME top bar turns it off)
+        self.disp_toggle = Gtk.Button(valign=Gtk.Align.CENTER)
+        self.disp_toggle.connect("clicked", self.on_display_toggle)
+        self.disp_row.add_suffix(self.disp_toggle)
         g.add(self.disp_row)
 
         self.SIZES = [("2560x1600", 2, "선명하게 (2560x1600, 200%)"),
@@ -619,13 +631,39 @@ class Window(Adw.ApplicationWindow):
         self.arr.queue_draw()
         return True
 
+    def on_display_toggle(self, _btn):
+        want = "control" if self.cfg.get("mode") == "display" else "display"
+        self.mode_row.set_selected([m[0] for m in self.MODES].index(want))   # saves
+        GLib.timeout_add(1500, self.refresh)
+
+    def update_display_toggle(self):
+        on = self.cfg.get("mode") == "display"
+        self.disp_toggle.set_label("끄기" if on else "켜기")
+        for cls, want in (("destructive-action", on), ("suggested-action", not on)):
+            (self.disp_toggle.add_css_class if want else self.disp_toggle.remove_css_class)(cls)
+        self.disp_btn.set_visible(on)
+
+    def sync_mode(self, st):
+        """Follow a mode change made outside the app (GNOME "stop screen sharing"),
+        so a later save here doesn't switch it back on."""
+        if not st or "display" not in st or self.save_id or time.time() - self.mode_set_at < 3:
+            return
+        mode = "display" if st["display"].get("on") else "control"
+        if mode != self.cfg.get("mode"):
+            self.cfg["mode"] = mode
+            self.mode_syncing = True
+            self.mode_row.set_selected([m[0] for m in self.MODES].index(mode))
+            self.mode_syncing = False
+
     def update_display(self, st):
+        self.sync_mode(st)
+        self.update_display_toggle()
         d = (st or {}).get("display") or {}
         btn = False
         if not st:
             title, sub, icon = "꺼짐", "백그라운드 서비스가 꺼져 있어요", "video-display-symbolic"
         elif not d.get("on"):
-            title, sub, icon = "꺼짐", "사용 방식에서 '확장 화면'을 고르면 켜져요", "video-display-symbolic"
+            title, sub, icon = "꺼짐", "켜면 태블릿이 노트북의 두 번째 모니터가 돼요", "video-display-symbolic"
         elif not d.get("running"):
             title, sub, icon = "시작하는 중…", "가상 모니터를 만드는 중", "content-loading-symbolic"
         elif not d.get("adb"):

@@ -596,10 +596,12 @@ class ExtendedDisplay:
     there, and taps it into full screen once (a full-screen request needs a real tap)."""
     SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "display.py")
     TAP = (800, 800)     # inside the page's cover in both orientations (screen is 2560x1600)
+    STOPPED_IN_GNOME = 4     # display.py exit code: "stop screen sharing" in the top bar
     APP_ID = "io.github.galaxymulticontrol"
 
-    def __init__(self, tablet):
+    def __init__(self, tablet, on_stopped):
         self.tablet = tablet
+        self.on_stopped = on_stopped     # the user stopped it in GNOME: turn the mode off
         self.proc = None
         self.args = None
         self.opened_for = None       # (serial, pid) the page was set up for
@@ -640,8 +642,15 @@ class ExtendedDisplay:
         port = cfg.get("display_port", 48765)
         if not self.running:
             if self.proc is not None:            # it exited by itself
+                code, self.proc = self.proc.returncode, None
+                if code == self.STOPPED_IN_GNOME:
+                    if self.page.get("visible") and self.tablet.adb_ok:
+                        threading.Thread(target=self._leave_page, daemon=True).start()
+                    self.page = {}
+                    self.fails = 0
+                    self.on_stopped()
+                    return
                 self.fails += 1
-                self.proc = None
                 self.next_try = time.time() + min(60, 3 * self.fails)
             if time.time() < self.next_try:
                 return
@@ -834,7 +843,7 @@ class Controller:
         self.shell = ShellBridge(lambda along: self.request("shell_enter", along),
                                  lambda: self.request("shell_sync"))
         self.update_geometry()
-        self.display = ExtendedDisplay(self.tablet)
+        self.display = ExtendedDisplay(self.tablet, self.display_stopped)
         self.tablet.adb_wifi = self.cfg.get("adb_wifi", True)
         self.tablet.want.set()       # adb info + clipboard whenever a device answers (USB or wireless debugging)
         self.clip = clip.ClipSync(self.cfg, self.tablet, self._set_text, self._set_image, log, notify,
@@ -877,6 +886,16 @@ class Controller:
 
     def display_mode(self):
         return self.cfg.get("mode") == "display"
+
+    def display_stopped(self):
+        """"Stop screen sharing" in the GNOME top bar: the mode goes back to tablet
+        control and stays there (saved), instead of the stream starting again."""
+        cur = config.load()
+        cur["mode"] = "control"
+        config.save(cur)
+        self.cfg["mode"] = "control"
+        log("GNOME에서 화면 공유를 멈춤: 확장 화면 끔")
+        self.request("reload")
 
     def status(self):
         _, _, tpx = self.tablet.get()

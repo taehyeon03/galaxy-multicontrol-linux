@@ -433,6 +433,9 @@ class Server:
                 self.mutter.button(btn, t == "down")
 
 
+STOPPED_IN_GNOME = 4    # exit code: the user stopped the screen sharing in GNOME
+
+
 def _bye(server):
     for c in list(server.clients):
         try:
@@ -547,7 +550,10 @@ def main():
         GLib.timeout_add(300, arrange)
 
     def closed():
-        log("Mutter 세션 종료")
+        # not us (we stop the session only after the loop ends): the user pressed
+        # "stop screen sharing" in the top bar -> the daemon turns the mode off
+        log("GNOME에서 화면 공유 중지")
+        state["final"] = state["stopped_in_gnome"] = True
         loop.quit()
 
     try:
@@ -581,6 +587,7 @@ def main():
     # SIGTERM: the mode was turned off -> the tablet page closes itself
     # SIGINT: restart with new settings -> the page stays and reconnects
     state["final"] = False
+    state["stopped_in_gnome"] = False
 
     def on_signal(final):
         state["final"] = final
@@ -598,6 +605,8 @@ def main():
             state["pipe"].set_state(Gst.State.NULL)
         mutter.stop()
         log("종료")
+    if state["stopped_in_gnome"]:
+        sys.exit(STOPPED_IN_GNOME)
 
 
 if __name__ == "__main__":
