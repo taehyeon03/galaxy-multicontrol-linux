@@ -261,6 +261,38 @@ class Window(Adw.ApplicationWindow):
         g.add(wl)
         page.add(g)
 
+        # --- mode
+        g = Adw.PreferencesGroup(title="사용 방식")
+        self.MODES = [("control", "태블릿 조작", "노트북 키보드·터치패드·마우스로 태블릿을 씀"),
+                      ("display", "확장 화면", "태블릿을 노트북의 두 번째 모니터로 씀 (태블릿 브라우저에 표시, "
+                                              "터치·펜으로 조작). USB 디버깅 필요")]
+        mode = Adw.ComboRow(title="모드", model=Gtk.StringList.new([m[1] for m in self.MODES]))
+        cur = [m[0] for m in self.MODES].index(self.cfg.get("mode", "control")) \
+            if self.cfg.get("mode", "control") in [m[0] for m in self.MODES] else 0
+        mode.set_selected(cur)
+        mode.set_subtitle(self.MODES[cur][2])
+
+        def mode_changed(r, _):
+            m = self.MODES[r.get_selected()]
+            r.set_subtitle(m[2])
+            self.cfg["mode"] = m[0]
+            self.save_soon(0)
+        mode.connect("notify::selected", mode_changed)
+        g.add(mode)
+        self.SIZES = ["1280x800", "1600x1000", "1920x1200", "2560x1600"]
+        size = Adw.ComboRow(title="확장 화면 해상도",
+                            subtitle="1280x800이면 글자 크기가 노트북과 비슷해요. 높을수록 선명하지만 작아요",
+                            model=Gtk.StringList.new(self.SIZES))
+        size.set_selected(self.SIZES.index(self.cfg.get("display_size", "1280x800"))
+                          if self.cfg.get("display_size") in self.SIZES else 0)
+
+        def size_changed(r, _):
+            self.cfg["display_size"] = self.SIZES[r.get_selected()]
+            self.save_soon(0)
+        size.connect("notify::selected", size_changed)
+        g.add(size)
+        page.add(g)
+
         # --- arrangement
         g = Adw.PreferencesGroup(title="배치",
                                  description="태블릿을 끌어서 실제 놓인 위치에 맞추세요. "

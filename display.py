@@ -1,0 +1,446 @@
+#!/usr/bin/env python3
+"""Extended display: the tablet becomes a second monitor of the laptop.
+
+* Mutter (GNOME) creates a virtual monitor through its ScreenCast/RemoteDesktop
+  D-Bus API; GNOME treats it like a plugged-in screen.
+* GStreamer encodes it to H.264 (VA-API on Intel/AMD, openh264 otherwise).
+* A small HTTP + WebSocket server sends the stream to a web page opened in the
+  tablet browser (WebCodecs decodes it). The page is reached as
+  http://localhost:PORT through `adb reverse`, so nothing is installed on the
+  tablet and the page counts as a secure context.
+* Touches and pen on the tablet come back over the same WebSocket and are fed to
+  Mutter as touch / absolute pointer events on that monitor.
+
+Run by the daemon (`display.py --width 1280 --height 800 --port 48765`), or by hand.
+"""
+import argparse
+import asyncio
+import base64
+import hashlib
+import json
+import os
+import struct
+import sys
+import threading
+import time
+
+import gi
+gi.require_version("Gst", "1.0")
+gi.require_version("GstVideo", "1.0")
+from gi.repository import Gio, GLib, Gst, GstVideo  # noqa: E402
+
+RD, SC = "org.gnome.Mutter.RemoteDesktop", "org.gnome.Mutter.ScreenCast"
+WEB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
+BTN_LEFT, BTN_RIGHT = 0x110, 0x111
+
+
+def log(*a):
+    print(time.strftime("%H:%M:%S"), "[display]", *a, flush=True)
+
+
+# ---------------------------------------------------------------- Mutter
+class Mutter:
+    """A remote-desktop session with one virtual monitor."""
+
+    def __init__(self, on_node, on_closed):
+        self.bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        self.errors = {}
+        self.rd = self._call(RD, "/org/gnome/Mutter/RemoteDesktop", RD, "CreateSession",
+                             None, "(o)")[0]
+        sid = self.bus.call_sync(RD, self.rd, "org.freedesktop.DBus.Properties", "Get",
+                                 GLib.Variant("(ss)", (RD + ".Session", "SessionId")),
+                                 GLib.VariantType("(v)"), 0, 5000, None).unpack()[0]
+        sc = self._call(SC, "/org/gnome/Mutter/ScreenCast", SC, "CreateSession",
+                        GLib.Variant("(a{sv})", ({"remote-desktop-session-id": GLib.Variant("s", sid)},)),
+                        "(o)")[0]
+        # cursor-mode 1 = embedded: the laptop cursor is drawn into the stream
+        self.stream = self._call(SC, sc, SC + ".Session", "RecordVirtual",
+                                 GLib.Variant("(a{sv})", ({"cursor-mode": GLib.Variant("u", 1)},)),
+                                 "(o)")[0]
+        self.bus.signal_subscribe(SC, SC + ".Stream", "PipeWireStreamAdded", self.stream, None,
+                                  Gio.DBusSignalFlags.NONE,
+                                  lambda *a: on_node(a[5].unpack()[0]))
+        self.bus.signal_subscribe(RD, RD + ".Session", "Closed", self.rd, None,
+                                  Gio.DBusSignalFlags.NONE, lambda *a: on_closed())
+        self._call(RD, self.rd, RD + ".Session", "Start", None, None)
+
+    def _call(self, dest, path, iface, method, args, ret):
+        r = self.bus.call_sync(dest, path, iface, method, args,
+                               GLib.VariantType(ret) if ret else None, 0, 5000, None)
+        return r.unpack() if r else None
+
+    def _notify(self, method, sig, args):
+        self.bus.call(RD, self.rd, RD + ".Session", method, GLib.Variant(sig, args),
+                      None, 0, 1000, None, self._done, method)
+
+    def _done(self, bus, res, method):
+        try:
+            bus.call_finish(res)
+        except GLib.Error as ex:
+            if not self.errors.get(method):
+                log(f"{method} 실패:", ex.message)
+            self.errors[method] = True
+
+    def stop(self):
+        try:
+            self._call(RD, self.rd, RD + ".Session", "Stop", None, None)
+        except GLib.Error:
+            pass
+
+    # input on the virtual monitor (x, y in its pixels)
+    def pointer(self, x, y):
+        self._notify("NotifyPointerMotionAbsolute", "(sdd)", (self.stream, x, y))
+
+    def button(self, button, down):
+        self._notify("NotifyPointerButton", "(ib)", (button, down))
+
+    def touch_down(self, slot, x, y):
+        self._notify("NotifyTouchDown", "(sudd)", (self.stream, slot, x, y))
+
+    def touch_move(self, slot, x, y):
+        self._notify("NotifyTouchMotion", "(sudd)", (self.stream, slot, x, y))
+
+    def touch_up(self, slot):
+        self._notify("NotifyTouchUp", "(u)", (slot,))
+
+
+# ---------------------------------------------------------------- placement
+DC = "org.gnome.Mutter.DisplayConfig"
+
+
+def display_state(bus):
+    return bus.call_sync(DC, "/org/gnome/Mutter/DisplayConfig", DC, "GetCurrentState", None,
+                         None, 0, 5000, None).unpack()
+
+
+def place(bus, virtual_connectors_before, side, offset_px):
+    """Put the new (virtual) monitor next to the laptop screen like the arrangement in
+    the settings app: side of the laptop, shifted offset_px along the shared edge."""
+    serial, monitors, logical, _ = display_state(bus)
+    current = {}                                    # connector -> (mode id, w, h)
+    for (conn, *_), modes, _props in monitors:
+        for mid, w, h, *_rest, mprops in modes:
+            if mprops.get("is-current"):
+                current[conn] = (mid, w, h)
+    new = [c for c in current if c not in virtual_connectors_before]
+    if not new:
+        return False
+    vconn = new[0]
+    lms = []
+    laptop = None
+    for x, y, scale, transform, primary, mons, _p in logical:
+        conns = [m[0] for m in mons]
+        if vconn in conns:
+            continue
+        lms.append([x, y, scale, transform, primary, conns])
+        if primary or laptop is None:
+            laptop = lms[-1]
+    if laptop is None:
+        return False
+    mid, lw, lh = current[laptop[5][0]]
+    lw, lh = round(lw / laptop[2]), round(lh / laptop[2])
+    lx, ly = laptop[0], laptop[1]
+    _, vw, vh = current[vconn]
+    off = int(offset_px)
+    vx, vy = {"right": (lx + lw, ly + off), "left": (lx - vw, ly + off),
+              "bottom": (lx + off, ly + lh), "top": (lx + off, ly - vh)}[side]
+    lms.append([vx, vy, 1.0, 0, False, [vconn]])
+    mx, my = min(l[0] for l in lms), min(l[1] for l in lms)     # layouts start at 0,0
+    args = [(l[0] - mx, l[1] - my, l[2], l[3], l[4],
+             [(c, current[c][0], {}) for c in l[5]]) for l in lms]
+    bus.call_sync(DC, "/org/gnome/Mutter/DisplayConfig", DC, "ApplyMonitorsConfig",
+                  GLib.Variant("(uua(iiduba(ssa{sv}))a{sv})", (serial, 1, args, {})),
+                  None, 0, 5000, None)
+    log(f"가상 모니터 배치: 노트북 {side}, {vx - mx},{vy - my}")
+    return True
+
+
+# ---------------------------------------------------------------- GStreamer
+def make_pipeline(node, w, h, kbps, fps):
+    src = (f"pipewiresrc path={node} always-copy=true do-timestamp=true keepalive-time=250 "
+           f"! video/x-raw,width={w},height={h},max-framerate={fps}/1 "
+           f"! queue leaky=downstream max-size-buffers=1 ! videoconvert ! video/x-raw,format=NV12 ")
+    tail = ("! h264parse config-interval=-1 "
+            "! video/x-h264,stream-format=byte-stream,alignment=au "
+            "! appsink name=sink emit-signals=true sync=false max-buffers=30")
+    encoders = []
+    if Gst.ElementFactory.find("vaapih264enc"):
+        encoders.append(f"! vaapih264enc rate-control=cbr bitrate={kbps} keyframe-period={fps * 4} "
+                        f"max-bframes=0 ! video/x-h264,profile=constrained-baseline ")
+        encoders.append(f"! vaapih264enc rate-control=cbr bitrate={kbps} keyframe-period={fps * 4} "
+                        f"max-bframes=0 ! video/x-h264,profile=main ")
+    if Gst.ElementFactory.find("openh264enc"):
+        encoders.append(f"! openh264enc bitrate={kbps * 1000} rate-control=bitrate complexity=low "
+                        f"usage-type=screen gop-size={fps * 4} ")
+    if Gst.ElementFactory.find("x264enc"):
+        encoders.append(f"! x264enc tune=zerolatency speed-preset=ultrafast bitrate={kbps} "
+                        f"key-int-max={fps * 4} ! video/x-h264,profile=constrained-baseline ")
+    for enc in encoders:
+        try:
+            p = Gst.parse_launch(src + enc + tail)
+        except GLib.Error:
+            continue
+        if p.set_state(Gst.State.PAUSED) != Gst.StateChangeReturn.FAILURE:
+            log("인코더:", enc.split()[1])
+            return p
+        p.set_state(Gst.State.NULL)
+    raise RuntimeError("H.264 인코더 없음 (gstreamer1.0-vaapi 또는 gstreamer1.0-plugins-bad 필요)")
+
+
+# ---------------------------------------------------------------- web server
+class Client:
+    def __init__(self, writer):
+        self.w = writer
+        self.waiting_key = True     # skip frames until a keyframe (fresh or after a drop)
+
+
+class Server:
+    def __init__(self, port, size, mutter, want_key):
+        self.port, self.size, self.mutter, self.want_key = port, size, mutter, want_key
+        self.clients = set()
+        self.loop = None
+        self.touch = {}             # pointerId -> slot
+
+    def start(self):
+        ready = threading.Event()
+
+        def run():
+            self.loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(self.loop)
+            try:
+                srv = self.loop.run_until_complete(
+                    asyncio.start_server(self._conn, "127.0.0.1", self.port))
+            except OSError as ex:
+                log(f"포트 {self.port} 사용 불가:", ex.strerror)
+                ready.set()
+                return
+            self.ok = True
+            log(f"웹 서버 http://localhost:{self.port}/")
+            ready.set()
+            self.loop.run_until_complete(srv.serve_forever())
+
+        self.ok = False
+        threading.Thread(target=run, daemon=True).start()
+        ready.wait(5)
+        return self.ok
+
+    # -- frames from the GStreamer thread
+    def frame(self, data, key, ts):
+        if self.loop and self.clients:
+            self.loop.call_soon_threadsafe(self._send_frame, data, key, ts)
+
+    def _send_frame(self, data, key, ts):
+        msg = ws_frame(b"\x01" + (b"\x01" if key else b"\x00") + struct.pack(">Q", ts) + data, 2)
+        for c in list(self.clients):
+            if c.waiting_key and not key:
+                continue
+            if c.w.transport.get_write_buffer_size() > 4 << 20:     # tablet can't keep up
+                c.waiting_key = True
+                self.want_key()
+                continue
+            c.waiting_key = False
+            c.w.write(msg)
+
+    # -- HTTP / WebSocket
+    async def _conn(self, reader, writer):
+        try:
+            head = await reader.readuntil(b"\r\n\r\n")
+        except (asyncio.IncompleteReadError, asyncio.LimitOverrunError, ConnectionError):
+            writer.close()
+            return
+        lines = head.decode(errors="replace").split("\r\n")
+        try:
+            method, path, _ = lines[0].split(" ", 2)
+        except ValueError:
+            writer.close()
+            return
+        hdr = {k.strip().lower(): v.strip() for k, _, v in (l.partition(":") for l in lines[1:] if l)}
+        path = path.split("?")[0]
+        if path == "/ws" and hdr.get("upgrade", "").lower() == "websocket":
+            await self._ws(reader, writer, hdr)
+            return
+        files = {"/": ("index.html", "text/html; charset=utf-8"),
+                 "/app.js": ("app.js", "text/javascript; charset=utf-8")}
+        if method != "GET" or path not in files:
+            writer.write(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+        else:
+            name, ctype = files[path]
+            with open(os.path.join(WEB, name), "rb") as f:
+                body = f.read()
+            writer.write(f"HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {len(body)}\r\n"
+                         f"Cache-Control: no-store\r\nConnection: close\r\n\r\n".encode() + body)
+        await writer.drain()
+        writer.close()
+
+    async def _ws(self, reader, writer, hdr):
+        accept = base64.b64encode(hashlib.sha1(
+            (hdr.get("sec-websocket-key", "") + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest())
+        writer.write(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                     b"Sec-WebSocket-Accept: " + accept + b"\r\n\r\n")
+        c = Client(writer)
+        w, h = self.size
+        writer.write(ws_frame(json.dumps({"t": "hello", "w": w, "h": h}).encode(), 1))
+        self.clients.add(c)
+        log("태블릿 화면 연결됨")
+        self.want_key()
+        try:
+            while True:
+                op, payload = await ws_read(reader)
+                if op == 8:
+                    break
+                if op == 9:
+                    writer.write(ws_frame(payload, 10))
+                elif op == 1:
+                    self._input(json.loads(payload), c)
+        except (asyncio.IncompleteReadError, ConnectionError, ValueError):
+            pass
+        finally:
+            self.clients.discard(c)
+            for slot in self.touch.values():
+                self.mutter.touch_up(slot)
+            self.touch.clear()
+            writer.close()
+            log("태블릿 화면 연결 끊김")
+
+    def _input(self, m, c):
+        t = m.get("t")
+        if t == "key":
+            c.waiting_key = True
+            self.want_key()
+            return
+        w, h = self.size
+        x = min(max(float(m.get("x", 0)), 0.0), 1.0) * (w - 1)
+        y = min(max(float(m.get("y", 0)), 0.0), 1.0) * (h - 1)
+        if m.get("kind") == "touch":
+            pid = m.get("id")
+            if t == "down":
+                slot = next(i for i in range(32) if i not in self.touch.values())
+                self.touch[pid] = slot
+                self.mutter.touch_down(slot, x, y)
+            elif t == "move" and pid in self.touch:
+                self.mutter.touch_move(self.touch[pid], x, y)
+            elif t in ("up", "cancel") and pid in self.touch:
+                self.mutter.touch_up(self.touch.pop(pid))
+        else:                                   # pen or mouse: absolute pointer
+            self.mutter.pointer(x, y)
+            if t in ("down", "up"):
+                btn = BTN_RIGHT if m.get("button") == 2 else BTN_LEFT
+                self.mutter.button(btn, t == "down")
+
+
+def ws_frame(payload, op):
+    n = len(payload)
+    if n < 126:
+        head = struct.pack(">BB", 0x80 | op, n)
+    elif n < 1 << 16:
+        head = struct.pack(">BBH", 0x80 | op, 126, n)
+    else:
+        head = struct.pack(">BBQ", 0x80 | op, 127, n)
+    return head + payload
+
+
+async def ws_read(reader):
+    """One (unfragmented) client frame -> (opcode, payload)."""
+    b0, b1 = await reader.readexactly(2)
+    n = b1 & 0x7F
+    if n == 126:
+        n = struct.unpack(">H", await reader.readexactly(2))[0]
+    elif n == 127:
+        n = struct.unpack(">Q", await reader.readexactly(8))[0]
+    if n > 1 << 20:
+        raise ValueError("frame too big")
+    mask = await reader.readexactly(4) if b1 & 0x80 else b"\0\0\0\0"
+    data = bytearray(await reader.readexactly(n))
+    for i in range(n):
+        data[i] ^= mask[i & 3]
+    return b0 & 0x0F, bytes(data)
+
+
+# ---------------------------------------------------------------- main
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--width", type=int, default=1280)
+    ap.add_argument("--height", type=int, default=800)
+    ap.add_argument("--port", type=int, default=48765)
+    ap.add_argument("--kbps", type=int, default=8000)
+    ap.add_argument("--fps", type=int, default=60)
+    ap.add_argument("--side", default="right", choices=["right", "left", "top", "bottom"])
+    ap.add_argument("--offset-px", type=float, default=0.0)
+    a = ap.parse_args()
+
+    Gst.init(None)
+    loop = GLib.MainLoop()
+    state = {"pipe": None}
+
+    def want_key():
+        p = state["pipe"]
+        if p:
+            p.get_by_name("sink").send_event(
+                GstVideo.video_event_new_upstream_force_key_unit(Gst.CLOCK_TIME_NONE, True, 0))
+
+    def on_sample(sink):
+        s = sink.emit("pull-sample")
+        buf = s.get_buffer()
+        ok, info = buf.map(Gst.MapFlags.READ)
+        if ok:
+            key = not buf.has_flags(Gst.BufferFlags.DELTA_UNIT)
+            ts = buf.pts // 1000 if buf.pts != Gst.CLOCK_TIME_NONE else int(time.monotonic() * 1e6)
+            server.frame(bytes(info.data), key, ts)
+            buf.unmap(info)
+        return Gst.FlowReturn.OK
+
+    def on_node(node):
+        log("가상 모니터 PipeWire 노드:", node)
+        p = make_pipeline(node, a.width, a.height, a.kbps, a.fps)
+        p.get_by_name("sink").connect("new-sample", on_sample)
+        bus = p.get_bus()
+        bus.add_signal_watch()
+        bus.connect("message::error", lambda b, msg: (log("GStreamer 오류:", msg.parse_error()[0].message),
+                                                       loop.quit()))
+        p.set_state(Gst.State.PLAYING)
+        state["pipe"] = p
+        GLib.timeout_add(300, arrange)
+
+    def closed():
+        log("Mutter 세션 종료")
+        loop.quit()
+
+    try:
+        before = {m[0][0] for m in display_state(Gio.bus_get_sync(Gio.BusType.SESSION, None))[1]}
+    except GLib.Error:
+        before = set()
+    tries = {"n": 0}
+
+    def arrange():
+        tries["n"] += 1
+        try:
+            done = place(mutter.bus, before, a.side, a.offset_px)
+        except GLib.Error as ex:
+            log("가상 모니터 배치 실패:", ex.message)
+            return False
+        return not done and tries["n"] < 20      # monitor shows up once the stream runs
+
+    try:
+        mutter = Mutter(on_node, closed)
+    except GLib.Error as ex:
+        log("가상 모니터를 만들 수 없음:", ex.message)
+        sys.exit(2)
+    log(f"가상 모니터 {a.width}x{a.height} 생성")
+    server = Server(a.port, (a.width, a.height), mutter, want_key)
+    if not server.start():
+        mutter.stop()
+        sys.exit(3)
+
+    for sig in (2, 15):
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, lambda *x: (loop.quit(), False)[1])
+    try:
+        loop.run()
+    finally:
+        if state["pipe"]:
+            state["pipe"].set_state(Gst.State.NULL)
+        mutter.stop()
+        log("종료")
+
+
+if __name__ == "__main__":
+    main()

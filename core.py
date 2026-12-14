@@ -559,6 +559,77 @@ class ShellBridge:
         self.call("SetState", "(sds)", (state, float(along), label))
 
 
+# ---------------------------------------------------------------- extended display
+class ExtendedDisplay:
+    """Runs display.py (virtual monitor streamed to the tablet browser) while the mode is
+    "display", and opens the page on the tablet over adb (adb reverse -> localhost)."""
+    SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "display.py")
+
+    def __init__(self, tablet):
+        self.tablet = tablet
+        self.proc = None
+        self.args = None
+        self.opened_for = None       # (serial, pid) the tablet page was opened for
+        self.fails = 0
+        self.next_try = 0.0
+
+    @property
+    def running(self):
+        return self.proc is not None and self.proc.poll() is None
+
+    def tick(self, cfg, geom):
+        want = cfg.get("mode") == "display"
+        w, h = (int(v) for v in str(cfg.get("display_size", "1280x800")).split("x"))
+        off_px = geom.off / geom.l_len_mm * geom.l_len_px
+        args = ["--width", str(w), "--height", str(h), "--port", str(cfg.get("display_port", 48765)),
+                "--kbps", str(cfg.get("display_kbps", 8000)), "--side", geom.side,
+                "--offset-px", f"{off_px:.0f}"]
+        if self.running and (not want or args != self.args):
+            self.stop()
+        if not want:
+            self.fails = 0
+            return
+        if not self.running:
+            if self.proc is not None:            # it exited by itself
+                self.fails += 1
+                self.proc = None
+                self.next_try = time.time() + min(60, 3 * self.fails)
+            if time.time() < self.next_try:
+                return
+            log("확장 디스플레이 시작", f"{w}x{h}")
+            self.proc = subprocess.Popen([sys.executable, self.SCRIPT, *args],
+                                         stdout=sys.stdout, stderr=sys.stderr)
+            self.args = args
+            self.opened_for = None
+            return
+        serial = self.tablet.serial
+        if serial and self.tablet.adb_ok and self.opened_for != (serial, self.proc.pid):
+            self.opened_for = (serial, self.proc.pid)
+            threading.Thread(target=self._open_page, args=(cfg.get("display_port", 48765),),
+                             daemon=True).start()
+
+    def _open_page(self, port):
+        try:
+            serial = self.tablet.serial
+            self.tablet._run("-s", serial, "reverse", f"tcp:{port}", f"tcp:{port}", timeout=10)
+            self.tablet.shell(f"am start -a android.intent.action.VIEW -d http://localhost:{port}/",
+                              timeout=10)
+            log("태블릿에서 확장 화면 페이지 열기")
+        except (subprocess.SubprocessError, OSError) as ex:
+            self.opened_for = None
+            log("태블릿 페이지 열기 실패:", ex)
+
+    def stop(self):
+        if self.proc is not None and self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(5)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+            log("확장 디스플레이 끔")
+        self.proc = None
+
+
 # ---------------------------------------------------------------- controller
 class Controller:
     def __init__(self, screen_px):
@@ -597,6 +668,7 @@ class Controller:
         self.shell = ShellBridge(lambda along: self.request("shell_enter", along),
                                  lambda: self.request("shell_sync"))
         self.update_geometry()
+        self.display = ExtendedDisplay(self.tablet)
         self.tablet.adb_wifi = self.cfg.get("adb_wifi", True)
         self.tablet.want.set()       # adb info + clipboard whenever a device answers (USB or wireless debugging)
         self.clip = clip.ClipSync(self.cfg, self.tablet, self._set_text, self._set_image, log, notify,
@@ -632,7 +704,11 @@ class Controller:
         # state first: the extension builds no barrier while its state is "offline"
         st = "tablet" if self.active else "idle" if self.connected else "disconnected"
         self.shell.state(st, -1.0, self.tablet_label())
-        self.shell.edge(self.geom.side, self.geom.strip())
+        # display mode: the tablet is a monitor, the pointer simply moves onto it
+        self.shell.edge(self.geom.side, None if self.display_mode() else self.geom.strip())
+
+    def display_mode(self):
+        return self.cfg.get("mode") == "display"
 
     def status(self):
         _, _, tpx = self.tablet.get()
@@ -739,7 +815,7 @@ class Controller:
 
     # ---- switching
     def activate(self, along_px):
-        if self.active or not self.connected or self.geom.strip() is None:
+        if self.active or not self.connected or self.geom.strip() is None or self.display_mode():
             return
         if time.time() < self.ready_at:
             time.sleep(max(0.0, self.ready_at - time.time()))
@@ -932,6 +1008,7 @@ class Controller:
             if now - last_geom > 1:
                 last_geom = now
                 self.update_geometry()
+                self.display.tick(self.cfg, self.geom)
             # re-send edge and state now and then: the extension loses them when GNOME
             # re-enables it (unlock) or another daemon instance said "offline"
             if self.shell.present and not self.active and now - last_sync > 20:
@@ -961,9 +1038,14 @@ class Controller:
                     self.cfg.clear()
                     self.cfg.update(new)
                     self.update_geometry()
-                    log("설정 다시 읽음:", self.cfg["side"], self.cfg["offset_mm"])
+                    if self.display_mode() and self.active:
+                        self.deactivate()
+                    self.shell_sync()
+                    self.display.tick(self.cfg, self.geom)
+                    log("설정 다시 읽음:", self.cfg["side"], self.cfg["offset_mm"], self.cfg.get("mode"))
                 elif cmd == "quit":
                     self.deactivate()
+                    self.display.stop()
                     if self.ble is not None:
                         self.ble.shutdown()
                     self.shell.state("offline")

@@ -25,7 +25,11 @@ DEFAULTS = {
     "adb_wifi": True,         # 케이블 연결 때 무선 adb도 켜서 무선에서도 클립보드/정확한 위치
     "clipboard_sync": True,   # 클립보드 양방향 공유 (adb 필요)
     "screenshot_sync": True,  # 태블릿 스크린샷 -> 노트북 클립보드 + 사진 폴더
-    "screenshot_dir": "~/Pictures/Galaxy Tab",         # BLE HID (블루투스로 태블릿 조작)
+    "screenshot_dir": "~/Pictures/Galaxy Tab",
+    "mode": "control",        # control: 노트북 입력으로 태블릿 조작 / display: 태블릿을 노트북 확장 화면으로
+    "display_size": "1280x800",   # 확장 화면 해상도 (노트북과 글자 크기가 비슷한 값)
+    "display_kbps": 8000,     # 확장 화면 H.264 비트레이트
+    "display_port": 48765,    # 확장 화면 웹 서버 포트 (adb reverse로 태블릿 localhost에 연결)
 }
 
 

@@ -16,6 +16,13 @@ missing=()
 /usr/bin/python3 -c "import venv, ensurepip" 2>/dev/null || missing+=(python3-venv)
 command -v adb >/dev/null || missing+=(adb)
 command -v wl-paste >/dev/null || missing+=(wl-clipboard)
+# extended display: GStreamer + PipeWire source + an H.264 encoder (VA-API or openh264)
+/usr/bin/python3 -c "import gi; gi.require_version('Gst', '1.0'); gi.require_version('GstVideo', '1.0')" 2>/dev/null \
+  || missing+=(gir1.2-gstreamer-1.0 gir1.2-gst-plugins-base-1.0)
+gst-inspect-1.0 pipewiresrc >/dev/null 2>&1 || missing+=(gstreamer1.0-pipewire)
+gst-inspect-1.0 h264parse >/dev/null 2>&1 || missing+=(gstreamer1.0-plugins-bad)
+gst-inspect-1.0 vaapih264enc >/dev/null 2>&1 || gst-inspect-1.0 openh264enc >/dev/null 2>&1 \
+  || missing+=(gstreamer1.0-vaapi)
 if [ ${#missing[@]} -gt 0 ]; then
   echo "설치 필요: ${missing[*]}"
   sudo apt-get install -y "${missing[@]}"
@@ -28,7 +35,8 @@ fi
 
 echo "== 파일 복사: $DEST"
 mkdir -p "$DEST" "$BIN" "$APPS" "$ICONS"
-cp "$SRC"/{aoa.py,ble_hid.py,clip.py,app.py,config.py,core.py,keymap.py} "$DEST"/
+cp "$SRC"/{aoa.py,ble_hid.py,clip.py,app.py,config.py,core.py,display.py,keymap.py} "$DEST"/
+mkdir -p "$DEST/web" && cp "$SRC"/web/{index.html,app.js} "$DEST/web/"
 mkdir -p "$DEST/android" && cp "$SRC/android/gmc-clip.dex" "$DEST/android/"
 cp "$SRC/data/$ID.svg" "$ICONS/$ID.svg"
 

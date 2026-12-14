@@ -24,6 +24,20 @@ can paste it.
 With USB debugging on, `adb` is used only to read the tablet cursor position and
 screen size (exact return edge). Without it the position is estimated.
 
+## Extended display mode
+
+Settings app → 사용 방식 → 모드: **확장 화면** turns the tablet into a second monitor
+of the laptop instead (USB debugging needed; a cable gives the best picture):
+
+- GNOME gets a virtual monitor (Mutter ScreenCast/RemoteDesktop D-Bus API), placed on
+  the side set in the arrangement; the pointer moves onto it like any monitor.
+- It is encoded to H.264 with GStreamer (VA-API, or openh264) and served by
+  `display.py` on `localhost:48765`; `adb reverse` maps that port on the tablet and
+  the page opens in the tablet browser (WebCodecs decodes it). Tap
+  "전체 화면으로 시작" once for full screen.
+- Touch on the tablet is sent back as touch events, the S Pen as the pointer.
+- Resolution: 1280x800 (default) gives about the same text size as the laptop.
+
 ## Install (Ubuntu 24.04, GNOME)
 
 ```bash
@@ -63,6 +77,7 @@ cd galaxy-multicontrol
 | `core.py` | background daemon: input capture (evdev), edge logic, switching, IPC |
 | `aoa.py` | USB transport (AOA v2 HID) |
 | `ble_hid.py` | Bluetooth transport (BLE HID over GATT via BlueZ D-Bus) |
+| `display.py`, `web/` | extended display: virtual monitor → H.264 → tablet browser page, touch/pen back |
 | `clip.py` | clipboard text both ways, laptop images → tablet, tablet screenshots → laptop (adb) |
 | `android/` | `ClipSet.java` sets the tablet clipboard; `build.sh` rebuilds the checked-in `gmc-clip.dex` |
 | `keymap.py` | Linux key codes → HID usages |
