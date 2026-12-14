@@ -33,6 +33,9 @@ const IFACE = `
       <arg type="d" direction="in" name="along"/>
       <arg type="s" direction="in" name="label"/>
     </method>
+    <method name="SetHotkey">
+      <arg type="s" direction="in" name="label"/>
+    </method>
     <method name="SetClipboardText">
       <arg type="s" direction="in" name="text"/>
     </method>
@@ -60,6 +63,7 @@ export default class GalaxyMultiControl extends Extension {
         this._edge = null;          // {side, x, y, w, h}
         this._state = 'offline';
         this._label = '태블릿';
+        this._hotkey = 'Ctrl+Alt+M';     // the daemon sends the one set in the settings app
         this._pressure = null;
         this._barrier = null;
         this._chip = null;
@@ -158,6 +162,12 @@ export default class GalaxyMultiControl extends Extension {
         this._edge = w > 0 && h > 0 ? {side, x, y, w, h} : null;
         this._layoutGlow();
         this._rebuildBarrier();
+    }
+
+    SetHotkey(label) {
+        this._hotkey = label || 'Ctrl+Alt+M';
+        if (this._indicator)
+            this._updateIndicator();
     }
 
     SetState(state, along, label) {
@@ -384,7 +394,7 @@ export default class GalaxyMultiControl extends Extension {
         let text;
         if (this._state === 'tablet') {
             ind.add_style_class_name('gmc-panel-active');
-            text = `${this._label} 제어 중 (Ctrl+Alt+M: 노트북으로)`;
+            text = `${this._label} 제어 중 (${this._hotkey}: 노트북으로)`;
         } else if (this._state === 'disconnected') {
             ind.add_style_class_name('gmc-panel-off');
             text = '태블릿 연결 안 됨';

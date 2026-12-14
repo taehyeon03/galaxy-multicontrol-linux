@@ -2,6 +2,7 @@
 """Galaxy Multi Control settings app (GTK4 + libadwaita)."""
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -366,14 +367,101 @@ class Window(Adw.ApplicationWindow):
         auto = Adw.SwitchRow(title="로그인할 때 자동 실행", active=os.path.exists(AUTOSTART))
         auto.connect("notify::active", self.on_autostart)
         g.add(auto)
-        hk = Adw.ActionRow(title="노트북으로 바로 돌아오기")
-        lbl = Gtk.ShortcutLabel(accelerator="<Control><Alt>m", valign=Gtk.Align.CENTER)
-        hk.add_suffix(lbl)
+        hk = Adw.ActionRow(title="바로 전환 단축키",
+                           subtitle="태블릿 조작 모드에서 누르면 노트북↔태블릿 제어가 바로 넘어가요")
+        self.hk_label = Gtk.ShortcutLabel(valign=Gtk.Align.CENTER)
+        hk.add_suffix(self.hk_label)
+        hk_btn = Gtk.Button(label="바꾸기", valign=Gtk.Align.CENTER)
+        hk_btn.connect("clicked", self.on_change_hotkey)
+        hk.add_suffix(hk_btn)
         g.add(hk)
+        self.show_hotkey()
         page.add(g)
 
         self.refresh()
         GLib.timeout_add(1000, self.refresh)
+
+    # ---- switch hotkey (stored as "ctrl+alt+m": modifiers + evdev key name, read by the daemon)
+    HK_MASKS = (("ctrl", Gdk.ModifierType.CONTROL_MASK), ("alt", Gdk.ModifierType.ALT_MASK),
+                ("shift", Gdk.ModifierType.SHIFT_MASK), ("super", Gdk.ModifierType.SUPER_MASK))
+    MOD_CODES = {29, 97, 56, 100, 42, 54, 125, 126}     # evdev Ctrl, Alt, Shift, Super (left/right)
+    ALONE = re.compile(r"f\d+|pause|scrolllock|insert")  # keys that may go without a modifier
+
+    @staticmethod
+    def evdev_name(code):
+        from evdev import ecodes
+        n = ecodes.KEY.get(code)
+        if isinstance(n, (list, tuple)):
+            n = next((x for x in n if x != "KEY_MIN_INTERESTING"), n[0])
+        return n[4:].lower() if isinstance(n, str) and n.startswith("KEY_") else None
+
+    def hotkey_accel(self, text):
+        """"ctrl+alt+m" -> "<Control><Alt>m" for Gtk.ShortcutLabel (key from the keymap)."""
+        from evdev import ecodes
+        parts = str(text).lower().split("+")
+        code = getattr(ecodes, "KEY_" + parts[-1].upper(), None)
+        disp = Gdk.Display.get_default()
+        if not isinstance(code, int) or disp is None:
+            return None
+        ok, _, keyvals = disp.map_keycode(code + 8)      # evdev code + 8 = XKB keycode
+        if not ok or not keyvals:
+            return None
+        mods = Gdk.ModifierType(0)
+        for name, mask in self.HK_MASKS:
+            if name in parts[:-1]:
+                mods |= mask
+        return Gtk.accelerator_name(keyvals[0], mods)
+
+    def show_hotkey(self):
+        text = self.cfg.get("hotkey", config.DEFAULTS["hotkey"])
+        self.hk_label.set_accelerator(self.hotkey_accel(text) or "")
+        self.hk_label.set_disabled_text(config.hotkey_label(text))
+
+    def on_change_hotkey(self, _btn):
+        dlg = Adw.AlertDialog(heading="새 단축키를 누르세요",
+                              body="Ctrl, Alt, Super 중 하나 이상과 함께 누르세요 (F1~F12는 혼자 눌러도 돼요).\n"
+                                   "Esc: 취소")
+        dlg.add_response("cancel", "취소")
+        dlg.add_response("default", "기본값 (Ctrl+Alt+M)")
+        dlg.set_close_response("cancel")
+        keys = Gtk.EventControllerKey(propagation_phase=Gtk.PropagationPhase.CAPTURE)
+        keys.connect("key-pressed", self.on_hotkey_key, dlg)
+        dlg.add_controller(keys)
+        dlg.connect("response", self.on_hotkey_response)
+        # the daemon would act on the old hotkey (or the same one again) while recording
+        dlg.connect("closed", lambda d: config.ipc("hotkey_resume"))
+        config.ipc("hotkey_pause")
+        dlg.present(self)
+        self.hk_dialog = dlg
+
+    def on_hotkey_key(self, _ctrl, keyval, keycode, state, dlg):
+        code = keycode - 8
+        if code in self.MOD_CODES:
+            return True                             # wait for the main key
+        mods = [name for name, mask in self.HK_MASKS if state & mask]
+        if code == 1 and not mods:                  # Esc: cancel
+            return False
+        name = self.evdev_name(code)
+        if name is None:
+            dlg.set_body("이 키는 쓸 수 없어요. 다른 키를 눌러 보세요.\nEsc: 취소")
+            return True
+        text = "+".join(mods + [name])
+        if not {"ctrl", "alt", "super"} & set(mods) and not self.ALONE.fullmatch(name):
+            dlg.set_body(f"{config.hotkey_label(text)}: 글자를 칠 때 겹쳐요. "
+                         "Ctrl, Alt, Super 중 하나와 함께 눌러 주세요.\nEsc: 취소")
+            return True
+        self.set_hotkey(text)
+        dlg.close()
+        return True
+
+    def on_hotkey_response(self, _dlg, response):
+        if response == "default":
+            self.set_hotkey(config.DEFAULTS["hotkey"])
+
+    def set_hotkey(self, text):
+        self.cfg["hotkey"] = text
+        self.show_hotkey()
+        self.save_soon(0)
 
     # ---- rows
     def slider_row(self, title, key, lo, hi, step, invert=False):

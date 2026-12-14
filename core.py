@@ -3,7 +3,8 @@
 
 Push the cursor past the laptop screen edge where the tablet sits (set in the
 settings app) and the laptop's touchpad/mouse/keyboard drive the tablet.
-Push back past the shared edge of the tablet, or press Ctrl+Alt+M, to return.
+Push back past the shared edge of the tablet, or press the switch hotkey (Ctrl+Alt+M
+unless changed in the settings app), to return.
 
 Tablet side needs nothing installed: over USB the laptop registers a HID mouse
 and keyboard on the tablet with Android Open Accessory (AOA v2). If adb (USB
@@ -35,7 +36,26 @@ import clip
 import config
 import keymap
 
-HOTKEY = (e.KEY_LEFTCTRL, e.KEY_LEFTALT, e.KEY_M)
+# switch hotkey, written like "ctrl+alt+m" (config "hotkey", set in the settings app):
+# modifiers, then an evdev key name without KEY_; left and right modifiers both count
+HOTKEY_MODS = {"ctrl": (e.KEY_LEFTCTRL, e.KEY_RIGHTCTRL), "alt": (e.KEY_LEFTALT, e.KEY_RIGHTALT),
+               "shift": (e.KEY_LEFTSHIFT, e.KEY_RIGHTSHIFT), "super": (e.KEY_LEFTMETA, e.KEY_RIGHTMETA)}
+DEFAULT_HOTKEY = config.DEFAULTS["hotkey"]
+
+
+def parse_hotkey(text):
+    """"ctrl+alt+m" -> (frozenset({"ctrl", "alt"}), KEY_M); None if not valid."""
+    parts = [p.strip().lower() for p in str(text or "").split("+")]
+    if not parts or not parts[-1] or any(p not in HOTKEY_MODS for p in parts[:-1]):
+        return None
+    code = getattr(e, "KEY_" + parts[-1].upper(), None)
+    if not isinstance(code, int) or any(code in keys for keys in HOTKEY_MODS.values()):
+        return None
+    return frozenset(parts[:-1]), code
+
+
+hotkey_label = config.hotkey_label
+
 LOG_T0 = time.time()
 
 
@@ -564,6 +584,10 @@ class ShellBridge:
     def state(self, state, along=-1.0, label=""):
         self.call("SetState", "(sds)", (state, float(along), label))
 
+    def hotkey(self, label):
+        # an older extension has no SetHotkey: the call just fails
+        self.call("SetHotkey", "(s)", (label,))
+
 
 # ---------------------------------------------------------------- extended display
 class ExtendedDisplay:
@@ -793,6 +817,8 @@ class Controller:
         self.edge_push = 0.0
         self.edge_away = 0.0
         self.held = set()
+        self.hotkey = parse_hotkey(self.cfg.get("hotkey")) or parse_hotkey(DEFAULT_HOTKEY)
+        self.hotkey_paused = 0.0     # the settings app is recording a new hotkey
         self.fx = self.fy = 0.0
         self.mods = 0
         self.keys = []
@@ -844,6 +870,8 @@ class Controller:
         # state first: the extension builds no barrier while its state is "offline"
         st = "tablet" if self.active else "idle" if self.connected else "disconnected"
         self.shell.state(st, -1.0, self.tablet_label())
+        self.shell.hotkey(hotkey_label(self.cfg.get("hotkey") if parse_hotkey(self.cfg.get("hotkey"))
+                                       else DEFAULT_HOTKEY))
         # display mode: the tablet is a monitor, the pointer simply moves onto it
         self.shell.edge(self.geom.side, None if self.display_mode() else self.geom.strip())
 
@@ -1035,7 +1063,11 @@ class Controller:
     # ---- event handling
     def hotkey_hit(self, code, down):
         (self.held.add if down else self.held.discard)(code)
-        return down and code == HOTKEY[-1] and all(k in self.held for k in HOTKEY[:-1])
+        mods, key = self.hotkey
+        if not down or code != key or time.time() < self.hotkey_paused:
+            return False
+        # exactly these modifiers: Ctrl+Shift+M is not Ctrl+M
+        return mods == {m for m, keys in HOTKEY_MODS.items() if any(k in self.held for k in keys)}
 
     def passive(self, actions):
         for a in actions:
@@ -1173,6 +1205,10 @@ class Controller:
                         self.deactivate()
                 elif cmd == "display_open":
                     self.display.open_now(self.cfg)
+                elif cmd == "hotkey_pause":    # settings app records a new hotkey (at most 2 min)
+                    self.hotkey_paused = time.time() + 120
+                elif cmd == "hotkey_resume":
+                    self.hotkey_paused = 0.0
                 elif cmd == "pair":
                     if self.ble is not None:
                         self.ble.start_pairing(120)
@@ -1183,6 +1219,12 @@ class Controller:
                     self.update_geometry()
                     if self.display_mode() and self.active:
                         self.deactivate()
+                    hk = parse_hotkey(self.cfg.get("hotkey"))
+                    if hk is None:
+                        log("전환 단축키를 못 읽음, 기본값 사용:", self.cfg.get("hotkey"))
+                    elif hk != self.hotkey:
+                        log("전환 단축키:", hotkey_label(self.cfg["hotkey"]))
+                    self.hotkey = hk or parse_hotkey(DEFAULT_HOTKEY)
                     self.shell_sync()
                     self.display.tick(self.cfg, self.geom)
                     log("설정 다시 읽음:", self.cfg["side"], self.cfg["offset_mm"], self.cfg.get("mode"))
@@ -1231,7 +1273,7 @@ class IpcHandler(socketserver.StreamRequestHandler):
             exp = ctl.probe(req.get("transport", "usb"), float(req.get("along", 540)))
             self.wfile.write((json.dumps({"expected": exp}) + "\n").encode())
             return
-        if cmd in ("reload", "quit", "pair", "home", "display_open"):
+        if cmd in ("reload", "quit", "pair", "home", "display_open", "hotkey_pause", "hotkey_resume"):
             ctl.request(cmd)
             if cmd == "quit":
                 self.server.ui.quit_soon()

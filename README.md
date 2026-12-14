@@ -84,7 +84,10 @@ cd galaxy-multicontrol
   classic Bluetooth, which the laptop refuses, and the input link times out.
 - While the cable is plugged in, adb over Wi-Fi is enabled too, so clipboard sharing
   keeps working wirelessly (until the tablet reboots).
-- **Ctrl+Alt+M** jumps back to the laptop at any time.
+- **Ctrl+Alt+M** switches control to the tablet and back at any time. Change it in the
+  settings app (일반 → 바로 전환 단축키 → 바꾸기): press the new keys with Ctrl, Alt or
+  Super (F1–F12 may go alone). Left and right modifiers both count; extra modifiers
+  don't match (Ctrl+Shift+M is not Ctrl+Alt+M).
 - Top-bar icon shows where control is (purple = tablet). Crossing shows an animation
   and the laptop cursor is hidden while the tablet has control.
 

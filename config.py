@@ -35,8 +35,18 @@ DEFAULTS = {
     "display_auto_open": True,      # 확장 화면을 켜면 태블릿 브라우저에서 자동으로 열기
     "display_auto_fullscreen": True,  # 페이지가 뜨면 adb로 한 번 눌러 전체 화면으로
     "display_stats": False,         # 태블릿 화면에 지연 표시
+    "hotkey": "ctrl+alt+m",   # 노트북↔태블릿 바로 전환 단축키 (수식키 + evdev 키 이름, KEY_ 빼고)
     "display_port": 48765,    # 확장 화면 웹 서버 포트 (adb reverse로 태블릿 localhost에 연결)
 }
+
+
+def hotkey_label(text):
+    """"ctrl+alt+m" -> "Ctrl+Alt+M"."""
+    names = {"ctrl": "Ctrl", "alt": "Alt", "shift": "Shift", "super": "Super"}
+    parts = str(text).lower().split("+")
+    key = parts[-1]
+    key = key.upper() if len(key) == 1 or (key[:1] == "f" and key[1:].isdigit()) else key.capitalize()
+    return "+".join([names.get(p, p) for p in parts[:-1]] + [key])
 
 
 def load():
