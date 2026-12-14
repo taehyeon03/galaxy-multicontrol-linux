@@ -568,35 +568,52 @@ class ShellBridge:
 # ---------------------------------------------------------------- extended display
 class ExtendedDisplay:
     """Runs display.py (virtual monitor streamed to the tablet browser) while the mode is
-    "display", and opens the page on the tablet over adb (adb reverse -> localhost)."""
+    "display", maps its port on the tablet (adb reverse -> localhost), opens the page
+    there, and taps it into full screen once (a full-screen request needs a real tap)."""
     SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "display.py")
+    TAP = (800, 800)     # inside the page's cover in both orientations (screen is 2560x1600)
+    APP_ID = "io.github.galaxymulticontrol"
 
     def __init__(self, tablet):
         self.tablet = tablet
         self.proc = None
         self.args = None
-        self.opened_for = None       # (serial, pid) the tablet page was opened for
+        self.opened_for = None       # (serial, pid) the page was set up for
+        self.port_serial = None      # adb transport that owns the port on the tablet
         self.fails = 0
         self.next_try = 0.0
+        self.page = {}               # display.py /status: clients, needs_tap, full, stats
+        self.taps = 0
+        self.watching = False
+        self.last_watch = 0.0
+        self.browser = {}            # serial -> default browser package
 
     @property
     def running(self):
         return self.proc is not None and self.proc.poll() is None
 
-    def tick(self, cfg, geom):
-        want = cfg.get("mode") == "display"
+    def args_for(self, cfg, geom):
         w, h = (int(v) for v in str(cfg.get("display_size", "2560x1600")).split("x"))
         off_px = geom.off / geom.l_len_mm * geom.l_len_px
         args = ["--width", str(w), "--height", str(h), "--port", str(cfg.get("display_port", 48765)),
                 "--kbps", str(cfg.get("display_kbps", 20000)),
                 "--quality", str(cfg.get("display_quality", 20)),
                 "--scale", str(cfg.get("display_scale", 2)), "--side", geom.side,
-                "--offset-px", f"{off_px:.0f}"]
+                "--offset-px", f"{off_px:.0f}",
+                "--decoder", cfg.get("display_decoder", "software")]
+        if cfg.get("display_stats", False):
+            args.append("--stats")
+        return args
+
+    def tick(self, cfg, geom):
+        want = cfg.get("mode") == "display"
+        args = self.args_for(cfg, geom)
         if self.running and (not want or args != self.args):
-            self.stop()
+            self.stop(final=not want)       # settings changed: restart, the page stays
         if not want:
             self.fails = 0
             return
+        port = cfg.get("display_port", 48765)
         if not self.running:
             if self.proc is not None:            # it exited by itself
                 self.fails += 1
@@ -604,23 +621,31 @@ class ExtendedDisplay:
                 self.next_try = time.time() + min(60, 3 * self.fails)
             if time.time() < self.next_try:
                 return
-            log("확장 디스플레이 시작", f"{w}x{h}")
+            log("확장 디스플레이 시작", args[1] + "x" + args[3], "배율", args[args.index("--scale") + 1])
             self.proc = subprocess.Popen([sys.executable, self.SCRIPT, *args],
                                          stdout=sys.stdout, stderr=sys.stderr)
             self.args = args
             self.opened_for = None
+            self.taps = 0
             return
         serial = self.tablet.serial
         if serial and self.tablet.adb_ok and self.opened_for != (serial, self.proc.pid):
             self.opened_for = (serial, self.proc.pid)
-            threading.Thread(target=self._open_page, args=(cfg.get("display_port", 48765),),
+            threading.Thread(target=self._open_page, args=(port, cfg.get("display_auto_open", True)),
+                             daemon=True).start()
+        elif not self.watching and time.time() - self.last_watch > 2:
+            self.watching = True
+            self.last_watch = time.time()
+            threading.Thread(target=self._watch, args=(port, cfg.get("display_auto_fullscreen", True)),
                              daemon=True).start()
 
-    def _open_page(self, port):
-        """Map the port on the tablet (adb reverse) and open the page unless one is open
-        already: an open page reconnects by itself within a second."""
+    def _open_page(self, port, auto_open, force=False):
+        """Map the port on the tablet and open the page unless one is open already: an
+        open page reconnects by itself within a second."""
         try:
             serial = self.tablet.serial
+            if not serial:
+                return
             # one transport at a time owns the port on the tablet: the old one (cable
             # unplugged or plugged back in) is dropped first
             for line in self.tablet._run("devices").splitlines()[1:]:
@@ -628,38 +653,121 @@ class ExtendedDisplay:
                 if other and other != serial and line.endswith("\tdevice"):
                     self.tablet._run("-s", other, "reverse", "--remove", f"tcp:{port}", timeout=5)
             self.tablet._run("-s", serial, "reverse", f"tcp:{port}", f"tcp:{port}", timeout=10)
+            moved = self.port_serial != serial      # (also: first time since the daemon started)
+            self.port_serial = serial
             log("확장 화면 포트 연결:", "USB" if ":" not in serial else "무선")
-            if self._clients(port, "drop"):          # a page on the old transport: move it over
+            if moved and self._status(port, "drop").get("clients"):   # page on the old transport
                 time.sleep(0.5)
-            for _ in range(8):
-                time.sleep(0.5)
-                if self._clients(port):
+            if force:
+                self._status(port, "rearm")
+            else:
+                if not auto_open:
                     return
-            self.tablet.shell(f"am start -a android.intent.action.VIEW -d http://localhost:{port}/",
-                              timeout=10)
+                for _ in range(8):
+                    time.sleep(0.5)
+                    if self._status(port).get("visible"):      # already on screen
+                        return
+            self.tablet.shell("input keyevent KEYCODE_WAKEUP", timeout=5)
+            # application_id: the browser reuses the tab it opened for us last time
+            self.tablet.shell(f"am start -a android.intent.action.VIEW -d http://localhost:{port}/ "
+                              f"--es com.android.browser.application_id {self.APP_ID}", timeout=10)
+            self.taps = 0
             log("태블릿에서 확장 화면 페이지 열기")
         except (subprocess.SubprocessError, OSError) as ex:
             self.opened_for = None
             log("태블릿 페이지 열기 실패:", ex)
 
+    def _watch(self, port, auto_full):
+        """Keep the page status for the settings app; tap a fresh page into full screen."""
+        try:
+            self.page = self._status(port)
+            if not self.page.get("clients"):
+                self.taps = 0
+                return
+            if not (auto_full and self.page.get("needs_tap") and self.taps < 2):
+                return
+            # the tap must land on the page: only when the browser is in front, awake, unlocked
+            if self._browser_in_front():
+                x, y = self._browser_center()
+                self.taps += 1
+                self.tablet.shell(f"input tap {x} {y}", timeout=5)
+                log("태블릿 페이지 전체 화면으로")
+        except (subprocess.SubprocessError, OSError, IndexError):
+            pass
+        finally:
+            self.watching = False
+
+    def _browser_in_front(self):
+        serial = self.tablet.serial
+        if serial not in self.browser:
+            out = self.tablet.shell("cmd package resolve-activity --brief -a android.intent.action.VIEW "
+                                    "-c android.intent.category.BROWSABLE -d http://localhost/", timeout=8)
+            self.browser[serial] = out.strip().splitlines()[-1].split("/")[0] if out.strip() else ""
+        pkg = self.browser.get(serial)
+        top = self.tablet.shell("dumpsys activity activities | grep -m1 topResumedActivity", timeout=8)
+        awake = "Awake" in self.tablet.shell("dumpsys power | grep -m1 mWakefulness=", timeout=8)
+        locked = "=true" in self.tablet.shell("dumpsys window | grep -m1 isKeyguardShowing", timeout=8)
+        return bool(pkg) and f" {pkg}/" in top and awake and not locked
+
+    def _browser_center(self):
+        """Middle of the browser's window (split screen, pop-up view), else TAP."""
+        pkg = self.browser.get(self.tablet.serial)
+        out = self.tablet.shell(f"am stack list | grep -m1 'taskId=.*{pkg}/.*visible=true'", timeout=8)
+        m = re.search(r"bounds=\[(\d+),(\d+)\]\[(\d+),(\d+)\]", out)
+        if not m:
+            return self.TAP
+        l, t, r, b = map(int, m.groups())
+        return (l + r) // 2, t + (b - t) * 3 // 5      # a bit low: clear of the address bar
+
+    def _leave_page(self):
+        """Mode turned off while the page was on screen: back to the tablet's home screen
+        (the browser keeps the tab; it is reused next time)."""
+        try:
+            if self._browser_in_front():
+                self.tablet.shell("input keyevent KEYCODE_HOME", timeout=5)
+                log("태블릿 홈 화면으로")
+        except (subprocess.SubprocessError, OSError, IndexError):
+            pass
+
+    def open_now(self, cfg):
+        """Settings app button: bring the page up on the tablet now, in full screen."""
+        if self.running and self.tablet.serial and self.tablet.adb_ok:
+            self.taps = 0
+            threading.Thread(target=self._open_page, args=(cfg.get("display_port", 48765), True, True),
+                             daemon=True).start()
+
+    def status(self, cfg):
+        st = self.page if self.running else {}
+        return {"on": cfg.get("mode") == "display", "running": self.running,
+                "page": bool(st.get("clients")), "full": bool(st.get("full")),
+                "transport": None if not self.port_serial else
+                ("usb" if ":" not in self.port_serial else "wifi"),
+                "stats": st.get("stats", {}), "adb": bool(self.tablet.adb_ok)}
+
     @staticmethod
-    def _clients(port, path="status"):
+    def _status(port, path="status"):
         import urllib.request
         try:
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/{path}", timeout=2) as r:
-                return json.loads(r.read()).get("clients", 0)
+                return json.loads(r.read())
         except (OSError, ValueError):
-            return 0
+            return {}
 
-    def stop(self):
+    def stop(self, final=True):
+        """final: the mode was turned off (the tablet page closes itself); otherwise a
+        restart with new settings (the page stays and reconnects)."""
+        on_screen = final and self.page.get("visible") and self.tablet.adb_ok
         if self.proc is not None and self.proc.poll() is None:
-            self.proc.terminate()
+            self.proc.send_signal(signal.SIGTERM if final else signal.SIGINT)
             try:
                 self.proc.wait(5)
             except subprocess.TimeoutExpired:
                 self.proc.kill()
-            log("확장 디스플레이 끔")
+            log("확장 디스플레이 끔" if final else "확장 디스플레이 다시 시작")
+        if on_screen:
+            threading.Thread(target=self._leave_page, daemon=True).start()
         self.proc = None
+        self.page = {}
 
 
 # ---------------------------------------------------------------- controller
@@ -753,6 +861,7 @@ class Controller:
                 "pair_left": max(0, int(self.ble.pair_until - time.time())) if self.ble.pairing else 0,
                 "connected": self.ble.connected},
             "adb": self.tablet.adb_ok, "model": self.tablet.model,
+            "display": self.display.status(self.cfg),
             "laptop": {"px": list(self.lpx), "mm": list(self.lmm)},
             "tablet": {"px": list(tpx), "mm": list(self.tablet.mm())},
             "config": self.cfg,
@@ -1062,6 +1171,8 @@ class Controller:
                 elif cmd == "home":         # give control back to the laptop
                     if self.active:
                         self.deactivate()
+                elif cmd == "display_open":
+                    self.display.open_now(self.cfg)
                 elif cmd == "pair":
                     if self.ble is not None:
                         self.ble.start_pairing(120)
@@ -1120,7 +1231,7 @@ class IpcHandler(socketserver.StreamRequestHandler):
             exp = ctl.probe(req.get("transport", "usb"), float(req.get("along", 540)))
             self.wfile.write((json.dumps({"expected": exp}) + "\n").encode())
             return
-        if cmd in ("reload", "quit", "pair", "home"):
+        if cmd in ("reload", "quit", "pair", "home", "display_open"):
             ctl.request(cmd)
             if cmd == "quit":
                 self.server.ui.quit_soon()

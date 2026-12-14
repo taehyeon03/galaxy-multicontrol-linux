@@ -7,7 +7,6 @@ const canvas = document.getElementById('screen');
 const ctx = canvas.getContext('2d', {alpha: false, desynchronized: true});
 const cover = document.getElementById('cover');
 const statusEl = document.getElementById('status');
-const go = document.getElementById('go');
 
 let ws = null;
 let decoder = null;
@@ -23,11 +22,20 @@ let clockOffset = null;      // server ms - page ms
 let bestRtt = Infinity;
 const pending = new Map();   // decoder timestamp -> decode() time
 const st = {frames: 0, net: [], dec: [], rtt: 0};
-const overlay = new URLSearchParams(location.search).has('stats')
-  ? document.body.appendChild(Object.assign(document.createElement('div'), {
+let overlay = null;
+function showOverlay(on) {
+  if (on && !overlay) {
+    overlay = document.body.appendChild(Object.assign(document.createElement('div'), {
       style: 'position:fixed;left:8px;top:8px;padding:4px 8px;background:#000a;color:#0f0;' +
-             'font:14px monospace;z-index:9;pointer-events:none;white-space:pre'}))
-  : null;
+             'font:14px monospace;z-index:9;pointer-events:none;white-space:pre'}));
+  } else if (!on && overlay) {
+    overlay.remove();
+    overlay = null;
+  }
+}
+showOverlay(new URLSearchParams(location.search).has('stats'));
+let everFull = false;        // the laptop taps the page into full screen only the first time
+let ended = false;           // the laptop turned the extended display off
 const median = a => a.length ? [...a].sort((x, y) => x - y)[a.length >> 1] : 0;
 
 function setStatus(text) { statusEl.textContent = text; }
@@ -112,7 +120,9 @@ function connect() {
   ws.binaryType = 'arraybuffer';
   ws.onopen = () => {
     connected = true;
+    ended = false;
     setStatus('연결됨');
+    reportState();
     reportCaps();
   };
   ws.onmessage = e => {
@@ -134,9 +144,17 @@ function connect() {
         }
         window.pageVersion = m.v;
         if (m.dec && !new URLSearchParams(location.search).get('dec')) decoderPref = m.dec;
+        showOverlay(m.stats || new URLSearchParams(location.search).has('stats'));
         size = {w: m.w, h: m.h};
         canvas.width = m.w;
         canvas.height = m.h;
+      } else if (m.t === 'bye') {          // extended display turned off on the laptop
+        ended = true;
+        everFull = false;                  // next time: full screen again by itself
+        if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+      } else if (m.t === 'rearm') {        // "open on tablet" in the settings app
+        everFull = false;
+        reportState();
       }
       return;
     }
@@ -145,9 +163,10 @@ function connect() {
   ws.onclose = () => {
     connected = false;
     resetDecoder();
-    setStatus('노트북 연결 대기 중…');
-    if (!document.fullscreenElement) cover.classList.remove('hidden');
-    setTimeout(connect, 1000);
+    setStatus(ended ? '노트북에서 확장 화면을 껐어요. 다시 켜면 이어서 보여요'
+                    : '노트북 연결 대기 중…');
+    if (!document.fullscreenElement || ended) cover.classList.remove('hidden');
+    setTimeout(connect, ended || document.hidden ? 3000 : 1000);
   };
 }
 
@@ -187,6 +206,18 @@ setInterval(() => {
   st.frames = 0; st.net = []; st.dec = [];
 }, 3000);
 
+// page state for the laptop: it taps the page into full screen once, when the page
+// is in front and not full screen yet (a full-screen request needs a real tap)
+function reportState() {
+  if (!connected) return;
+  ws.send(JSON.stringify({t: 'state', visible: document.visibilityState === 'visible',
+                          focused: document.hasFocus(), full: !!document.fullscreenElement,
+                          everFull}));
+}
+setInterval(reportState, 2000);
+window.addEventListener('focus', reportState);
+window.addEventListener('blur', reportState);
+
 // ---------------------------------------------------------------- full screen + keep awake
 async function keepAwake() {
   try {
@@ -197,7 +228,8 @@ async function keepAwake() {
   } catch (e) { /* not allowed right now */ }
 }
 
-go.addEventListener('click', async () => {
+// the whole cover is the button (the laptop's automatic tap lands anywhere on it)
+cover.addEventListener('click', async () => {
   try { await document.documentElement.requestFullscreen({navigationUI: 'hide'}); } catch (e) { /* ok */ }
   try { await screen.orientation.lock('landscape'); } catch (e) { /* ok */ }
   keepAwake();
@@ -206,10 +238,14 @@ go.addEventListener('click', async () => {
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible') keepAwake();
   else resetDecoder();
+  reportState();
 });
 document.addEventListener('fullscreenchange', () => {
-  if (!document.fullscreenElement) cover.classList.remove('hidden');
+  if (document.fullscreenElement) everFull = true;
+  else cover.classList.remove('hidden');
+  reportState();
 });
+keepAwake();
 
 // ---------------------------------------------------------------- input
 function toStream(e) {

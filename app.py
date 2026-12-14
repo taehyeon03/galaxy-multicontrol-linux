@@ -279,28 +279,59 @@ class Window(Adw.ApplicationWindow):
             self.save_soon(0)
         mode.connect("notify::selected", mode_changed)
         g.add(mode)
+        page.add(g)
+
+        # --- extended display
+        g = Adw.PreferencesGroup(
+            title="확장 화면",
+            description="태블릿을 두 번째 모니터로 쓸 때. USB 디버깅이 필요해요. 케이블을 한 번 꽂으면 "
+                        "그다음엔 뽑아도 같은 Wi-Fi에서 무선으로 이어져요.")
+        self.disp_row = Adw.ActionRow(title="꺼짐")
+        self.disp_icon = Gtk.Image.new_from_icon_name("video-display-symbolic")
+        self.disp_row.add_prefix(self.disp_icon)
+        self.disp_btn = Gtk.Button(label="태블릿에서 열기", valign=Gtk.Align.CENTER)
+        self.disp_btn.connect("clicked", lambda b: (config.ipc("display_open"),
+                                                    GLib.timeout_add(1500, self.refresh)))
+        self.disp_row.add_suffix(self.disp_btn)
+        g.add(self.disp_row)
+
         self.SIZES = [("2560x1600", 2, "선명하게 (2560x1600, 200%)"),
                       ("2560x1600", 1, "가장 넓게 (2560x1600, 100%)"),
                       ("1920x1200", 1, "넓게 (1920x1200, 100%)"),
-                      ("1280x800", 1, "가볍게 (1280x800, 무선이 느릴 때)")]
-        size = Adw.ComboRow(title="확장 화면 해상도",
-                            subtitle="선명하게: 태블릿 해상도 그대로, 글자 크기는 노트북과 비슷",
-                            model=Gtk.StringList.new([z[2] for z in self.SIZES]))
+                      ("1280x800", 1, "가볍게 (1280x800)")]
         cur_size = (self.cfg.get("display_size", "2560x1600"), int(self.cfg.get("display_scale", 2)))
-        size.set_selected(next((i for i, z in enumerate(self.SIZES) if z[:2] == cur_size), 0))
+        g.add(self.combo_row(
+            "해상도", "선명하게: 태블릿 해상도 그대로, 글자 크기는 노트북과 비슷",
+            [z[2] for z in self.SIZES],
+            next((i for i, z in enumerate(self.SIZES) if z[:2] == cur_size), 0),
+            lambda i: self.cfg.update(display_size=self.SIZES[i][0], display_scale=self.SIZES[i][1])))
 
-        def size_changed(r, _):
-            z = self.SIZES[r.get_selected()]
-            self.cfg["display_size"], self.cfg["display_scale"] = z[0], z[1]
-            self.save_soon(0)
-        size.connect("notify::selected", size_changed)
-        g.add(size)
+        self.QUALITY = [(16, 30000, "선명 (USB 권장)"), (20, 20000, "보통"), (26, 8000, "가볍게 (무선이 느릴 때)")]
+        cur_q = int(self.cfg.get("display_quality", 20))
+        g.add(self.combo_row(
+            "화질", "높을수록 글자가 또렷하고 데이터를 더 써요",
+            [q[2] for q in self.QUALITY],
+            min(range(len(self.QUALITY)), key=lambda i: abs(self.QUALITY[i][0] - cur_q)),
+            lambda i: self.cfg.update(display_quality=self.QUALITY[i][0], display_kbps=self.QUALITY[i][1])))
+
+        self.DECODERS = [("software", "소프트웨어 (지연 적음, 권장)"),
+                         ("hardware", "하드웨어 (배터리 절약, 지연 조금 더)")]
+        g.add(self.combo_row(
+            "태블릿 디코딩", None, [d[1] for d in self.DECODERS],
+            0 if self.cfg.get("display_decoder", "software") == "software" else 1,
+            lambda i: self.cfg.update(display_decoder=self.DECODERS[i][0])))
+
+        g.add(self.switch_row("태블릿에서 자동으로 열기", "확장 화면을 켜면 태블릿 브라우저에 화면이 바로 떠요",
+                              "display_auto_open"))
+        g.add(self.switch_row("자동으로 전체 화면", "페이지가 뜨면 노트북이 대신 눌러서 전체 화면으로 바꿔요",
+                              "display_auto_fullscreen"))
+        g.add(self.switch_row("지연 표시", "태블릿 화면 왼쪽 위에 전송·디코딩 시간을 보여줘요", "display_stats"))
         page.add(g)
 
         # --- arrangement
         g = Adw.PreferencesGroup(title="배치",
-                                 description="태블릿을 끌어서 실제 놓인 위치에 맞추세요. "
-                                             "주황색 변으로 커서를 밀면 태블릿으로 넘어가요.")
+                                 description="태블릿을 끌어서 실제 놓인 위치에 맞추세요. 태블릿 조작: 주황색 "
+                                             "변으로 커서를 밀면 넘어가요. 확장 화면: 그 자리에 모니터가 놓여요.")
         self.arr = Arrangement(self.on_arrangement)
         self.arr.side = self.cfg["side"]
         self.arr.off = float(self.cfg["offset_mm"])
@@ -359,6 +390,18 @@ class Window(Adw.ApplicationWindow):
             self.save_soon()
         adj.connect("value-changed", changed)
         row.add_suffix(scale)
+        return row
+
+    def combo_row(self, title, subtitle, labels, selected, on_select):
+        row = Adw.ComboRow(title=title, model=Gtk.StringList.new(labels))
+        if subtitle:
+            row.set_subtitle(subtitle)
+        row.set_selected(selected)
+
+        def changed(r, _):
+            on_select(r.get_selected())
+            self.save_soon(0)
+        row.connect("notify::selected", changed)
         return row
 
     def switch_row(self, title, subtitle, key):
@@ -484,8 +527,38 @@ class Window(Adw.ApplicationWindow):
                 self.status_row.set_subtitle("USB 케이블을 꽂거나, 무선으로 추가한 태블릿의 블루투스를 켜세요")
                 self.status_icon.set_from_icon_name("network-offline-symbolic")
         self.update_ble(st)
+        self.update_display(st)
         self.arr.queue_draw()
         return True
+
+    def update_display(self, st):
+        d = (st or {}).get("display") or {}
+        btn = False
+        if not st:
+            title, sub, icon = "꺼짐", "백그라운드 서비스가 꺼져 있어요", "video-display-symbolic"
+        elif not d.get("on"):
+            title, sub, icon = "꺼짐", "사용 방식에서 '확장 화면'을 고르면 켜져요", "video-display-symbolic"
+        elif not d.get("running"):
+            title, sub, icon = "시작하는 중…", "가상 모니터를 만드는 중", "content-loading-symbolic"
+        elif not d.get("adb"):
+            title, sub, icon = ("태블릿 연결 대기 중", "USB 케이블을 꽂고 USB 디버깅을 허용하세요 "
+                                "(한 번 꽂은 뒤로는 같은 Wi-Fi면 무선으로 돼요)", "network-offline-symbolic")
+        elif not d.get("page"):
+            title, sub, icon = "태블릿 페이지 기다리는 중", "태블릿 화면이 켜져 있는지 확인하세요", \
+                "content-loading-symbolic"
+            btn = True
+        else:
+            how = "USB" if d.get("transport") == "usb" else "무선"
+            title = f"태블릿에 표시 중 · {how}" + (" · 전체 화면" if d.get("full") else "")
+            s_ = d.get("stats") or {}
+            sub = (f"지연: 전송 {float(s_['net']):.0f} ms · 디코딩 {float(s_['dec']):.0f} ms · "
+                   f"{s_.get('fps', '?')} fps") if "net" in s_ and "dec" in s_ else "화면 전송 중"
+            icon = "emblem-ok-symbolic"
+            btn = True
+        self.disp_row.set_title(title)
+        self.disp_row.set_subtitle(sub)
+        self.disp_icon.set_from_icon_name(icon)
+        self.disp_btn.set_sensitive(btn)
 
 
 class App(Adw.Application):

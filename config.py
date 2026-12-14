@@ -31,6 +31,10 @@ DEFAULTS = {
     "display_scale": 2,       # 확장 화면 GNOME 배율: 2 = 노트북과 비슷한 글자 크기로 선명하게
     "display_kbps": 20000,    # 확장 화면 최대 비트레이트 (kbps)
     "display_quality": 20,    # 화질 (VA-API qvbr quality-factor, 낮을수록 선명, 1..51)
+    "display_decoder": "software",  # 태블릿 디코딩: software (지연 적음) / hardware
+    "display_auto_open": True,      # 확장 화면을 켜면 태블릿 브라우저에서 자동으로 열기
+    "display_auto_fullscreen": True,  # 페이지가 뜨면 adb로 한 번 눌러 전체 화면으로
+    "display_stats": False,         # 태블릿 화면에 지연 표시
     "display_port": 48765,    # 확장 화면 웹 서버 포트 (adb reverse로 태블릿 localhost에 연결)
 }
 

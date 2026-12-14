@@ -34,8 +34,13 @@ of the laptop instead (USB debugging needed once; then a cable or Wi-Fi):
   placed on the side set in the arrangement; the pointer moves onto it like any monitor.
 - `display.py` encodes it to H.264 with GStreamer (VA-API High profile, quality-based
   bitrate, colour conversion on the GPU; openh264 as fallback) and serves it on
-  `localhost:48765`; `adb reverse` maps that port on the tablet and the page opens in
-  the tablet browser. Tap "전체 화면으로 시작" once for full screen.
+  `localhost:48765`; `adb reverse` maps that port on the tablet.
+- **Hands-free start**: turning the mode on wakes the tablet, opens the page in its
+  default browser (the same tab is reused every time) and taps it into full screen over
+  adb (a page may only go full screen after a real tap). The tap is sent only when the
+  browser is in front, the tablet is awake and unlocked, and the page has not been full
+  screen yet: leave full screen yourself and it stays that way. Turning the mode off
+  closes full screen and goes back to the tablet's home screen.
 - The page decodes with WebCodecs in software: Android hardware decoders hold a
   frame back. `h264sps.py` also marks the stream as having no frame reordering
   (SPS VUI bitstream_restriction), so no decoder waits for later frames.
@@ -44,8 +49,12 @@ of the laptop instead (USB debugging needed once; then a cable or Wi-Fi):
   the stream moves to Wi-Fi by itself (the page reconnects within a second), plug it
   back in and it returns to USB. After the tablet restarts, plug the cable once again.
   On a slow Wi-Fi pick the 1280x800 resolution in the settings app.
-- Delay figures (encode, transfer, decode) go to `~/.cache/galaxy-multicontrol/daemon.log`;
-  open the page with `?stats` to see them on the tablet.
+- Settings app → **확장 화면** group: state (USB / Wi-Fi, full screen, live delay),
+  a "태블릿에서 열기" button, resolution, picture quality, tablet decoding
+  (software: least delay; hardware: saves battery), automatic open, automatic full
+  screen, and delay figures on the tablet. Changing a setting restarts the stream; the
+  page on the tablet stays and reconnects.
+- Delay figures (encode, transfer, decode) also go to `~/.cache/galaxy-multicontrol/daemon.log`.
 
 ## Install (Ubuntu 24.04, GNOME)
 

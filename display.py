@@ -241,12 +241,15 @@ class Client:
     def __init__(self, writer):
         self.w = writer
         self.waiting_key = True     # skip frames until a keyframe (fresh or after a drop)
+        self.state = {}             # page: visible, focused, full (screen), everFull
 
 
 class Server:
-    def __init__(self, port, size, mutter, want_key, decoder="prefer-software"):
+    def __init__(self, port, size, mutter, want_key, decoder="prefer-software", stats=False):
         self.port, self.size, self.mutter, self.want_key = port, size, mutter, want_key
         self.decoder = decoder
+        self.show_stats = stats
+        self.last_stats = {}        # latest delay report from the page
         self.clients = set()
         self.loop = None
         self.touch = {}             # pointerId -> slot
@@ -287,6 +290,8 @@ class Server:
         self.sent[0] += 1
         self.sent[1] += len(data)
         for c in list(self.clients):
+            if c.state.get("visible") is False:     # tab in the background: no video
+                continue
             if c.waiting_key and not key:
                 continue
             if c.w.transport.get_write_buffer_size() > 4 << 20:     # tablet can't keep up
@@ -318,8 +323,23 @@ class Server:
             for c in list(self.clients):
                 c.w.close()         # the page reconnects within a second, over the new one
             path = "/status"
-        if path == "/status":       # the daemon asks whether a page is already showing
-            body = json.dumps({"clients": len(self.clients)}).encode()
+        if path == "/rearm":        # settings app "open on tablet": full screen again
+            for c in list(self.clients):
+                c.state["everFull"] = False
+                c.w.write(ws_frame(b'{"t":"rearm"}', 1))
+            path = "/status"
+        if path == "/status":       # the daemon: is a page showing, does it need the full-screen tap
+            st = [c.state for c in self.clients]
+            body = json.dumps({
+                "clients": len(self.clients),
+                # (the page gets focus only after a first touch: visibility is what counts;
+                #  the daemon checks with adb that the browser is in front before tapping)
+                "needs_tap": any(x.get("visible") and not x.get("full") and not x.get("everFull")
+                                 for x in st),
+                "full": any(x.get("full") for x in st),
+                "visible": any(x.get("visible") for x in st),
+                "stats": self.last_stats if self.clients else {},
+            }).encode()
             writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
                          b"Content-Length: " + str(len(body)).encode() + b"\r\nConnection: close\r\n\r\n" + body)
             await writer.drain()
@@ -349,7 +369,7 @@ class Server:
         c = Client(writer)
         w, h = self.size
         writer.write(ws_frame(json.dumps({"t": "hello", "w": w, "h": h, "v": web_version(),
-                                          "dec": self.decoder}).encode(), 1))
+                                          "dec": self.decoder, "stats": self.show_stats}).encode(), 1))
         self.clients.add(c)
         log("태블릿 화면 연결됨")
         self.want_key()
@@ -383,7 +403,15 @@ class Server:
                                            "s": time.monotonic_ns() / 1e6}).encode(), 1))
             return
         if t == "stats":
+            if "fps" in m:
+                self.last_stats = {k: v for k, v in m.items() if k != "t"}
             log("태블릿:", " ".join(f"{k}={v}" for k, v in m.items() if k != "t"))
+            return
+        if t == "state":
+            if m.get("visible") and c.state.get("visible") is False:    # back in front
+                c.waiting_key = True
+                self.want_key()
+            c.state = m
             return
         w, h = self.size
         x = min(max(float(m.get("x", 0)), 0.0), 1.0) * (w - 1)
@@ -403,6 +431,15 @@ class Server:
             if t in ("down", "up"):
                 btn = BTN_RIGHT if m.get("button") == 2 else BTN_LEFT
                 self.mutter.button(btn, t == "down")
+
+
+def _bye(server):
+    for c in list(server.clients):
+        try:
+            c.w.write(ws_frame(b'{"t":"bye"}', 1))
+            c.w.close()
+        except (ConnectionError, RuntimeError):
+            pass
 
 
 def web_version():
@@ -453,6 +490,7 @@ def main():
     ap.add_argument("--scale", type=float, default=1.0, help="GNOME UI scale of the monitor")
     ap.add_argument("--decoder", default="software", choices=["software", "hardware"],
                     help="tablet decoder: Android hardware decoders hold one frame back")
+    ap.add_argument("--stats", action="store_true", help="show delay figures on the tablet")
     ap.add_argument("--fps", type=int, default=60)
     ap.add_argument("--side", default="right", choices=["right", "left", "top", "bottom"])
     ap.add_argument("--offset-px", type=float, default=0.0)
@@ -534,17 +572,28 @@ def main():
         sys.exit(2)
     log(f"가상 모니터 {a.width}x{a.height} 생성")
     server = Server(a.port, (a.width, a.height), mutter, want_key,
-                    "prefer-hardware" if a.decoder == "hardware" else "prefer-software")
+                    "prefer-hardware" if a.decoder == "hardware" else "prefer-software", a.stats)
     GLib.timeout_add_seconds(5, report)
     if not server.start():
         mutter.stop()
         sys.exit(3)
 
-    for sig in (2, 15):
-        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, lambda *x: (loop.quit(), False)[1])
+    # SIGTERM: the mode was turned off -> the tablet page closes itself
+    # SIGINT: restart with new settings -> the page stays and reconnects
+    state["final"] = False
+
+    def on_signal(final):
+        state["final"] = final
+        loop.quit()
+        return False
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, 15, on_signal, True)
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, 2, on_signal, False)
     try:
         loop.run()
     finally:
+        if state["final"] and server.loop and server.clients:   # restart: the page just reconnects
+            server.loop.call_soon_threadsafe(_bye, server)
+            time.sleep(0.3)
         if state["pipe"]:
             state["pipe"].set_state(Gst.State.NULL)
         mutter.stop()
