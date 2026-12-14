@@ -19,6 +19,7 @@ import base64
 import hashlib
 import json
 import os
+import socket
 import struct
 import sys
 import threading
@@ -28,6 +29,8 @@ import gi
 gi.require_version("Gst", "1.0")
 gi.require_version("GstVideo", "1.0")
 from gi.repository import Gio, GLib, Gst, GstVideo  # noqa: E402
+
+import h264sps  # noqa: E402
 
 RD, SC = "org.gnome.Mutter.RemoteDesktop", "org.gnome.Mutter.ScreenCast"
 WEB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
@@ -113,19 +116,27 @@ def display_state(bus):
                          None, 0, 5000, None).unpack()
 
 
-def place(bus, virtual_connectors_before, side, offset_px):
+def place(bus, virtual_connectors_before, side, offset_px, want_scale=1.0, size=None):
     """Put the new (virtual) monitor next to the laptop screen like the arrangement in
-    the settings app: side of the laptop, shifted offset_px along the shared edge."""
-    serial, monitors, logical, _ = display_state(bus)
-    current = {}                                    # connector -> (mode id, w, h)
+    the settings app: side of the laptop, shifted offset_px along the shared edge, with
+    the UI scale given (2 = same text size as half the resolution, but sharp)."""
+    serial, monitors, logical, props = display_state(bus)
+    logical_px = props.get("layout-mode", 1) == 1   # 2 = physical: layout in real pixels
+    current = {}                                    # connector -> (mode id, w, h, scales)
     for (conn, *_), modes, _props in monitors:
-        for mid, w, h, *_rest, mprops in modes:
+        for mid, w, h, _rate, _pref, scales, mprops in modes:
             if mprops.get("is-current"):
-                current[conn] = (mid, w, h)
+                current[conn] = (mid, w, h, list(scales))
+
+    def layout_size(conn, sc):
+        _, w, h, _ = current[conn]
+        return (round(w / sc), round(h / sc)) if logical_px else (w, h)
     new = [c for c in current if c not in virtual_connectors_before]
     if not new:
         return False
     vconn = new[0]
+    if size and tuple(current[vconn][1:3]) != tuple(size):
+        return False                # still the placeholder mode: the stream hasn't negotiated yet
     lms = []
     laptop = None
     for x, y, scale, transform, primary, mons, _p in logical:
@@ -137,53 +148,91 @@ def place(bus, virtual_connectors_before, side, offset_px):
             laptop = lms[-1]
     if laptop is None:
         return False
-    mid, lw, lh = current[laptop[5][0]]
-    lw, lh = round(lw / laptop[2]), round(lh / laptop[2])
+    lw, lh = layout_size(laptop[5][0], laptop[2])
     lx, ly = laptop[0], laptop[1]
-    _, vw, vh = current[vconn]
+    vscale = next((s for s in current[vconn][3] if abs(s - want_scale) < 0.01), 1.0)
+    vw, vh = layout_size(vconn, vscale)
     off = int(offset_px)
     vx, vy = {"right": (lx + lw, ly + off), "left": (lx - vw, ly + off),
               "bottom": (lx + off, ly + lh), "top": (lx + off, ly - vh)}[side]
-    lms.append([vx, vy, 1.0, 0, False, [vconn]])
+    rects = [(l[0], l[1], *layout_size(l[5][0], l[2])) for l in lms]
+
+    def overlaps(x, y):
+        return any(x < rx + rw and rx < x + vw and y < ry + rh and ry < y + vh for rx, ry, rw, rh in rects)
+    if overlaps(vx, vy):        # another monitor already sits there: go past all of them
+        if side == "right":
+            vx = max(rx + rw for rx, _, rw, _ in rects)
+        elif side == "left":
+            vx = min(rx for rx, _, _, _ in rects) - vw
+        elif side == "bottom":
+            vy = max(ry + rh for _, ry, _, rh in rects)
+        else:
+            vy = min(ry for _, ry, _, _ in rects) - vh
+    lms.append([vx, vy, vscale, 0, False, [vconn]])
     mx, my = min(l[0] for l in lms), min(l[1] for l in lms)     # layouts start at 0,0
     args = [(l[0] - mx, l[1] - my, l[2], l[3], l[4],
              [(c, current[c][0], {}) for c in l[5]]) for l in lms]
     bus.call_sync(DC, "/org/gnome/Mutter/DisplayConfig", DC, "ApplyMonitorsConfig",
                   GLib.Variant("(uua(iiduba(ssa{sv}))a{sv})", (serial, 1, args, {})),
                   None, 0, 5000, None)
-    log(f"가상 모니터 배치: 노트북 {side}, {vx - mx},{vy - my}")
+    log(f"가상 모니터 배치: 노트북 {side}, {vx - mx},{vy - my}, 배율 {vscale:g}")
     return True
 
 
 # ---------------------------------------------------------------- GStreamer
-def make_pipeline(node, w, h, kbps, fps):
-    src = (f"pipewiresrc path={node} always-copy=true do-timestamp=true keepalive-time=250 "
-           f"! video/x-raw,width={w},height={h},max-framerate={fps}/1 "
-           f"! queue leaky=downstream max-size-buffers=1 ! videoconvert ! video/x-raw,format=NV12 ")
-    tail = ("! h264parse config-interval=-1 "
-            "! video/x-h264,stream-format=byte-stream,alignment=au "
-            "! appsink name=sink emit-signals=true sync=false max-buffers=30")
-    encoders = []
+def _encoders(kbps, fps, quality):
+    """(converter, encoder) candidates, best first. Long GOP: keyframes are sent when a
+    page connects or asks for one, periodic ones would only cost bandwidth."""
+    gop = fps * 60
+    out = []
     if Gst.ElementFactory.find("vaapih264enc"):
-        encoders.append(f"! vaapih264enc rate-control=cbr bitrate={kbps} keyframe-period={fps * 4} "
-                        f"max-bframes=0 ! video/x-h264,profile=constrained-baseline ")
-        encoders.append(f"! vaapih264enc rate-control=cbr bitrate={kbps} keyframe-period={fps * 4} "
-                        f"max-bframes=0 ! video/x-h264,profile=main ")
+        rcs = [f"rate-control=qvbr bitrate={kbps} quality-factor={quality}",
+               f"rate-control=vbr bitrate={kbps}", f"rate-control=cbr bitrate={kbps}"]
+        convs = ["vaapipostproc"] if Gst.ElementFactory.find("vaapipostproc") else []
+        convs.append("videoconvert ! video/x-raw,format=NV12")
+        for rc in rcs:
+            for prof in ("high", "main", "constrained-baseline"):
+                for conv in convs:
+                    out.append((conv, f"vaapih264enc {rc} keyframe-period={gop} max-bframes=0 num-slices=4 "
+                                      f"! video/x-h264,profile={prof}"))
     if Gst.ElementFactory.find("openh264enc"):
-        encoders.append(f"! openh264enc bitrate={kbps * 1000} rate-control=bitrate complexity=low "
-                        f"usage-type=screen gop-size={fps * 4} ")
+        out.append(("videoconvert ! video/x-raw,format=I420",
+                    f"openh264enc bitrate={kbps * 1000} rate-control=bitrate complexity=low "
+                    f"usage-type=screen gop-size={gop}"))
     if Gst.ElementFactory.find("x264enc"):
-        encoders.append(f"! x264enc tune=zerolatency speed-preset=ultrafast bitrate={kbps} "
-                        f"key-int-max={fps * 4} ! video/x-h264,profile=constrained-baseline ")
-    for enc in encoders:
-        try:
-            p = Gst.parse_launch(src + enc + tail)
-        except GLib.Error:
+        out.append(("videoconvert ! video/x-raw,format=I420",
+                    f"x264enc tune=zerolatency speed-preset=veryfast bitrate={kbps} "
+                    f"key-int-max={gop} bframes=0 ! video/x-h264,profile=high"))
+    return out
+
+
+def _works(conv, enc, w, h):
+    """Encode a few test frames: catches settings the driver refuses only at run time."""
+    try:
+        p = Gst.parse_launch(f"videotestsrc num-buffers=3 ! video/x-raw,format=BGRx,width={w},height={h} "
+                             f"! {conv} ! {enc} ! h264parse ! fakesink")
+    except GLib.Error:
+        return False
+    p.set_state(Gst.State.PLAYING)
+    msg = p.get_bus().timed_pop_filtered(8 * Gst.SECOND, Gst.MessageType.EOS | Gst.MessageType.ERROR)
+    p.set_state(Gst.State.NULL)
+    return msg is not None and msg.type == Gst.MessageType.EOS
+
+
+def make_pipeline(node, w, h, kbps, fps, quality):
+    for conv, enc in _encoders(kbps, fps, quality):
+        if not _works(conv, enc, w, h):
             continue
-        if p.set_state(Gst.State.PAUSED) != Gst.StateChangeReturn.FAILURE:
-            log("인코더:", enc.split()[1])
-            return p
-        p.set_state(Gst.State.NULL)
+        p = Gst.parse_launch(
+            # keepalive repeats the last frame now and then while nothing changes, so a
+            # page that connects gets a picture at once
+            f"pipewiresrc path={node} always-copy=true do-timestamp=true keepalive-time=250 "
+            f"! video/x-raw,width={w},height={h},max-framerate={fps}/1 "
+            f"! queue leaky=downstream max-size-buffers=1 ! {conv} ! {enc} "
+            f"! h264parse config-interval=-1 ! video/x-h264,stream-format=byte-stream,alignment=au "
+            f"! appsink name=sink emit-signals=true sync=false max-buffers=30")
+        log("인코더:", conv.split()[0], "→", " ".join(enc.split()[:3]), enc.split("profile=")[-1])
+        return p
     raise RuntimeError("H.264 인코더 없음 (gstreamer1.0-vaapi 또는 gstreamer1.0-plugins-bad 필요)")
 
 
@@ -195,11 +244,13 @@ class Client:
 
 
 class Server:
-    def __init__(self, port, size, mutter, want_key):
+    def __init__(self, port, size, mutter, want_key, decoder="prefer-software"):
         self.port, self.size, self.mutter, self.want_key = port, size, mutter, want_key
+        self.decoder = decoder
         self.clients = set()
         self.loop = None
         self.touch = {}             # pointerId -> slot
+        self.sent = [0, 0]          # frames, bytes since the last stats line
 
     def start(self):
         ready = threading.Event()
@@ -225,12 +276,16 @@ class Server:
         return self.ok
 
     # -- frames from the GStreamer thread
-    def frame(self, data, key, ts):
+    def frame(self, data, key):
         if self.loop and self.clients:
-            self.loop.call_soon_threadsafe(self._send_frame, data, key, ts)
+            self.loop.call_soon_threadsafe(self._send_frame, data, key)
 
-    def _send_frame(self, data, key, ts):
+    def _send_frame(self, data, key):
+        # timestamp = send time (server monotonic us): the page measures transfer delay with it
+        ts = time.monotonic_ns() // 1000
         msg = ws_frame(b"\x01" + (b"\x01" if key else b"\x00") + struct.pack(">Q", ts) + data, 2)
+        self.sent[0] += 1
+        self.sent[1] += len(data)
         for c in list(self.clients):
             if c.waiting_key and not key:
                 continue
@@ -259,6 +314,17 @@ class Server:
         if path == "/ws" and hdr.get("upgrade", "").lower() == "websocket":
             await self._ws(reader, writer, hdr)
             return
+        if path == "/drop":         # the daemon moved the port to another adb transport
+            for c in list(self.clients):
+                c.w.close()         # the page reconnects within a second, over the new one
+            path = "/status"
+        if path == "/status":       # the daemon asks whether a page is already showing
+            body = json.dumps({"clients": len(self.clients)}).encode()
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                         b"Content-Length: " + str(len(body)).encode() + b"\r\nConnection: close\r\n\r\n" + body)
+            await writer.drain()
+            writer.close()
+            return
         files = {"/": ("index.html", "text/html; charset=utf-8"),
                  "/app.js": ("app.js", "text/javascript; charset=utf-8")}
         if method != "GET" or path not in files:
@@ -277,9 +343,13 @@ class Server:
             (hdr.get("sec-websocket-key", "") + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest())
         writer.write(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
                      b"Sec-WebSocket-Accept: " + accept + b"\r\n\r\n")
+        sock = writer.get_extra_info("socket")
+        if sock is not None:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         c = Client(writer)
         w, h = self.size
-        writer.write(ws_frame(json.dumps({"t": "hello", "w": w, "h": h}).encode(), 1))
+        writer.write(ws_frame(json.dumps({"t": "hello", "w": w, "h": h, "v": web_version(),
+                                          "dec": self.decoder}).encode(), 1))
         self.clients.add(c)
         log("태블릿 화면 연결됨")
         self.want_key()
@@ -308,6 +378,13 @@ class Server:
             c.waiting_key = True
             self.want_key()
             return
+        if t == "ping":             # clock sync for the page's delay measurement
+            c.w.write(ws_frame(json.dumps({"t": "pong", "c": m.get("c"),
+                                           "s": time.monotonic_ns() / 1e6}).encode(), 1))
+            return
+        if t == "stats":
+            log("태블릿:", " ".join(f"{k}={v}" for k, v in m.items() if k != "t"))
+            return
         w, h = self.size
         x = min(max(float(m.get("x", 0)), 0.0), 1.0) * (w - 1)
         y = min(max(float(m.get("y", 0)), 0.0), 1.0) * (h - 1)
@@ -326,6 +403,15 @@ class Server:
             if t in ("down", "up"):
                 btn = BTN_RIGHT if m.get("button") == 2 else BTN_LEFT
                 self.mutter.button(btn, t == "down")
+
+
+def web_version():
+    """Changes when the page files change: an open page reloads itself on reconnect."""
+    h = hashlib.sha1()
+    for name in ("index.html", "app.js"):
+        with open(os.path.join(WEB, name), "rb") as f:
+            h.update(f.read())
+    return h.hexdigest()[:12]
 
 
 def ws_frame(payload, op):
@@ -362,7 +448,11 @@ def main():
     ap.add_argument("--width", type=int, default=1280)
     ap.add_argument("--height", type=int, default=800)
     ap.add_argument("--port", type=int, default=48765)
-    ap.add_argument("--kbps", type=int, default=8000)
+    ap.add_argument("--kbps", type=int, default=20000, help="maximum bitrate")
+    ap.add_argument("--quality", type=int, default=20, help="1 (best) .. 51, VA-API qvbr")
+    ap.add_argument("--scale", type=float, default=1.0, help="GNOME UI scale of the monitor")
+    ap.add_argument("--decoder", default="software", choices=["software", "hardware"],
+                    help="tablet decoder: Android hardware decoders hold one frame back")
     ap.add_argument("--fps", type=int, default=60)
     ap.add_argument("--side", default="right", choices=["right", "left", "top", "bottom"])
     ap.add_argument("--offset-px", type=float, default=0.0)
@@ -378,20 +468,37 @@ def main():
             p.get_by_name("sink").send_event(
                 GstVideo.video_event_new_upstream_force_key_unit(Gst.CLOCK_TIME_NONE, True, 0))
 
+    enc_ms = []
+    sps_cache = {}
+
     def on_sample(sink):
         s = sink.emit("pull-sample")
         buf = s.get_buffer()
+        p = state["pipe"]
+        clock = p.get_clock() if p else None
+        if clock and buf.pts != Gst.CLOCK_TIME_NONE:      # capture -> encoded
+            enc_ms.append((clock.get_time() - p.get_base_time() - buf.pts) / 1e6)
         ok, info = buf.map(Gst.MapFlags.READ)
         if ok:
-            key = not buf.has_flags(Gst.BufferFlags.DELTA_UNIT)
-            ts = buf.pts // 1000 if buf.pts != Gst.CLOCK_TIME_NONE else int(time.monotonic() * 1e6)
-            server.frame(bytes(info.data), key, ts)
+            # SPS fix-up: tells the tablet's decoder not to hold frames back
+            data = h264sps.fix_access_unit(bytes(info.data), sps_cache)
+            server.frame(data, not buf.has_flags(Gst.BufferFlags.DELTA_UNIT))
             buf.unmap(info)
         return Gst.FlowReturn.OK
 
+    def report():
+        n, b = server.sent
+        if n and server.clients:
+            e = sorted(enc_ms) or [0]
+            log(f"전송 {n / 5:.0f}fps {b * 8 / 5 / 1000:.0f}kbps 인코딩 {e[len(e) // 2]:.1f}ms "
+                f"(최대 {e[-1]:.1f})")
+        server.sent = [0, 0]
+        enc_ms.clear()
+        return True
+
     def on_node(node):
         log("가상 모니터 PipeWire 노드:", node)
-        p = make_pipeline(node, a.width, a.height, a.kbps, a.fps)
+        p = make_pipeline(node, a.width, a.height, a.kbps, a.fps, a.quality)
         p.get_by_name("sink").connect("new-sample", on_sample)
         bus = p.get_bus()
         bus.add_signal_watch()
@@ -414,7 +521,7 @@ def main():
     def arrange():
         tries["n"] += 1
         try:
-            done = place(mutter.bus, before, a.side, a.offset_px)
+            done = place(mutter.bus, before, a.side, a.offset_px, a.scale, (a.width, a.height))
         except GLib.Error as ex:
             log("가상 모니터 배치 실패:", ex.message)
             return False
@@ -426,7 +533,9 @@ def main():
         log("가상 모니터를 만들 수 없음:", ex.message)
         sys.exit(2)
     log(f"가상 모니터 {a.width}x{a.height} 생성")
-    server = Server(a.port, (a.width, a.height), mutter, want_key)
+    server = Server(a.port, (a.width, a.height), mutter, want_key,
+                    "prefer-hardware" if a.decoder == "hardware" else "prefer-software")
+    GLib.timeout_add_seconds(5, report)
     if not server.start():
         mutter.stop()
         sys.exit(3)

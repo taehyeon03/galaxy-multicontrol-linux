@@ -279,15 +279,19 @@ class Window(Adw.ApplicationWindow):
             self.save_soon(0)
         mode.connect("notify::selected", mode_changed)
         g.add(mode)
-        self.SIZES = ["1280x800", "1600x1000", "1920x1200", "2560x1600"]
+        self.SIZES = [("2560x1600", 2, "선명하게 (2560x1600, 200%)"),
+                      ("2560x1600", 1, "가장 넓게 (2560x1600, 100%)"),
+                      ("1920x1200", 1, "넓게 (1920x1200, 100%)"),
+                      ("1280x800", 1, "가볍게 (1280x800, 무선이 느릴 때)")]
         size = Adw.ComboRow(title="확장 화면 해상도",
-                            subtitle="1280x800이면 글자 크기가 노트북과 비슷해요. 높을수록 선명하지만 작아요",
-                            model=Gtk.StringList.new(self.SIZES))
-        size.set_selected(self.SIZES.index(self.cfg.get("display_size", "1280x800"))
-                          if self.cfg.get("display_size") in self.SIZES else 0)
+                            subtitle="선명하게: 태블릿 해상도 그대로, 글자 크기는 노트북과 비슷",
+                            model=Gtk.StringList.new([z[2] for z in self.SIZES]))
+        cur_size = (self.cfg.get("display_size", "2560x1600"), int(self.cfg.get("display_scale", 2)))
+        size.set_selected(next((i for i, z in enumerate(self.SIZES) if z[:2] == cur_size), 0))
 
         def size_changed(r, _):
-            self.cfg["display_size"] = self.SIZES[r.get_selected()]
+            z = self.SIZES[r.get_selected()]
+            self.cfg["display_size"], self.cfg["display_scale"] = z[0], z[1]
             self.save_soon(0)
         size.connect("notify::selected", size_changed)
         g.add(size)

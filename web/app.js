@@ -11,9 +11,24 @@ const go = document.getElementById('go');
 
 let ws = null;
 let decoder = null;
+let needKey = false;
 let size = {w: 1280, h: 800};
+// decoder: hardware decoders on Android hold one frame back; the server picks
+let decoderPref = new URLSearchParams(location.search).get('dec') || 'prefer-software';
 let wakeLock = null;
 let connected = false;
+
+// delay measurement (reported to the laptop log; on screen with ?stats)
+let clockOffset = null;      // server ms - page ms
+let bestRtt = Infinity;
+const pending = new Map();   // decoder timestamp -> decode() time
+const st = {frames: 0, net: [], dec: [], rtt: 0};
+const overlay = new URLSearchParams(location.search).has('stats')
+  ? document.body.appendChild(Object.assign(document.createElement('div'), {
+      style: 'position:fixed;left:8px;top:8px;padding:4px 8px;background:#000a;color:#0f0;' +
+             'font:14px monospace;z-index:9;pointer-events:none;white-space:pre'}))
+  : null;
+const median = a => a.length ? [...a].sort((x, y) => x - y)[a.length >> 1] : 0;
 
 function setStatus(text) { statusEl.textContent = text; }
 
@@ -45,11 +60,17 @@ function makeDecoder(codec) {
         canvas.height = frame.displayHeight;
       }
       ctx.drawImage(frame, 0, 0);
+      const t0 = pending.get(frame.timestamp);
+      if (t0 !== undefined) {
+        st.dec.push(performance.now() - t0);
+        pending.delete(frame.timestamp);
+      }
+      st.frames++;
       frame.close();
     },
     error: e => { console.warn('decoder', e); resetDecoder(); },
   });
-  d.configure({codec, optimizeForLatency: true, hardwareAcceleration: 'prefer-hardware'});
+  d.configure({codec, optimizeForLatency: true, hardwareAcceleration: decoderPref});
   return d;
 }
 
@@ -64,7 +85,19 @@ function onVideo(buf) {
     if (!codec) return;
     decoder = makeDecoder(codec);
   }
-  if (decoder.decodeQueueSize > 8 && !key) return;   // falling behind: wait for a keyframe
+  if (needKey && !key) return;
+  if (decoder.decodeQueueSize > 8 && !key) {
+    // falling behind: a skipped frame breaks every later one that refers to it,
+    // so skip up to a fresh keyframe instead of showing a damaged picture
+    needKey = true;
+    if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({t: 'key'}));
+    return;
+  }
+  if (key) needKey = false;
+  const now = performance.now();
+  if (clockOffset !== null) st.net.push(now + clockOffset - ts / 1000);
+  pending.set(ts, now);
+  if (pending.size > 120) pending.delete(pending.keys().next().value);
   try {
     decoder.decode(new EncodedVideoChunk({type: key ? 'key' : 'delta', timestamp: ts, data: payload}));
   } catch (e) {
@@ -77,11 +110,30 @@ function onVideo(buf) {
 function connect() {
   ws = new WebSocket(`ws://${location.host}/ws`);
   ws.binaryType = 'arraybuffer';
-  ws.onopen = () => { connected = true; setStatus('연결됨'); };
+  ws.onopen = () => {
+    connected = true;
+    setStatus('연결됨');
+    reportCaps();
+  };
   ws.onmessage = e => {
     if (typeof e.data === 'string') {
       const m = JSON.parse(e.data);
+      if (m.t === 'pong') {
+        const now = performance.now(), rtt = now - m.c;
+        st.rtt = rtt;
+        if (rtt <= bestRtt * 1.5 || clockOffset === null) {   // keep the tightest samples
+          bestRtt = Math.min(bestRtt, rtt);
+          clockOffset = m.s - (m.c + rtt / 2);
+        }
+        return;
+      }
       if (m.t === 'hello') {
+        if (window.pageVersion && m.v && m.v !== window.pageVersion) {   // laptop side updated
+          location.reload();
+          return;
+        }
+        window.pageVersion = m.v;
+        if (m.dec && !new URLSearchParams(location.search).get('dec')) decoderPref = m.dec;
         size = {w: m.w, h: m.h};
         canvas.width = m.w;
         canvas.height = m.h;
@@ -104,6 +156,36 @@ if (!('VideoDecoder' in window)) {
 } else {
   connect();
 }
+
+// which decoders this browser has (logged on the laptop, for tuning)
+async function reportCaps() {
+  const out = {t: 'stats', ua: navigator.userAgent.replace(/.*\) /, '').slice(0, 80)};
+  const tries = {h264_hw: ['avc1.640033', 'prefer-hardware'], h264_sw: ['avc1.640033', 'prefer-software'],
+                 vp8_sw: ['vp8', 'prefer-software'], vp9_hw: ['vp09.00.51.08', 'prefer-hardware'],
+                 vp9_sw: ['vp09.00.51.08', 'prefer-software'], av1_hw: ['av01.0.13M.08', 'prefer-hardware']};
+  for (const [k, [codec, hw]] of Object.entries(tries)) {
+    try {
+      const r = await VideoDecoder.isConfigSupported({codec, codedWidth: 2560, codedHeight: 1600,
+                                                      hardwareAcceleration: hw});
+      out[k] = r.supported ? 1 : 0;
+    } catch (e) { out[k] = 'err'; }
+  }
+  if (connected) ws.send(JSON.stringify(out));
+}
+
+setInterval(() => {
+  if (connected) ws.send(JSON.stringify({t: 'ping', c: performance.now()}));
+}, 1000);
+setInterval(() => {
+  const r = {fps: (st.frames / 3).toFixed(0), net: median(st.net).toFixed(1),
+             net_max: Math.max(0, ...st.net).toFixed(1), dec: median(st.dec).toFixed(1),
+             dec_max: Math.max(0, ...st.dec).toFixed(1), rtt: st.rtt.toFixed(1),
+             queue: decoder ? decoder.decodeQueueSize : -1, dec_mode: decoderPref,
+             size: canvas.width + 'x' + canvas.height};
+  if (connected && st.frames) ws.send(JSON.stringify({t: 'stats', ...r}));
+  if (overlay) overlay.textContent = Object.entries(r).map(([k, v]) => k + ' ' + v).join('\n');
+  st.frames = 0; st.net = []; st.dec = [];
+}, 3000);
 
 // ---------------------------------------------------------------- full screen + keep awake
 async function keepAwake() {

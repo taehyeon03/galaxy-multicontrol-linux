@@ -27,16 +27,25 @@ screen size (exact return edge). Without it the position is estimated.
 ## Extended display mode
 
 Settings app → 사용 방식 → 모드: **확장 화면** turns the tablet into a second monitor
-of the laptop instead (USB debugging needed; a cable gives the best picture):
+of the laptop instead (USB debugging needed once; then a cable or Wi-Fi):
 
-- GNOME gets a virtual monitor (Mutter ScreenCast/RemoteDesktop D-Bus API), placed on
-  the side set in the arrangement; the pointer moves onto it like any monitor.
-- It is encoded to H.264 with GStreamer (VA-API, or openh264) and served by
-  `display.py` on `localhost:48765`; `adb reverse` maps that port on the tablet and
-  the page opens in the tablet browser (WebCodecs decodes it). Tap
-  "전체 화면으로 시작" once for full screen.
+- GNOME gets a virtual monitor (Mutter ScreenCast/RemoteDesktop D-Bus API) at the
+  tablet's own 2560x1600 with 200 % scale (sharp, text the size of the laptop's),
+  placed on the side set in the arrangement; the pointer moves onto it like any monitor.
+- `display.py` encodes it to H.264 with GStreamer (VA-API High profile, quality-based
+  bitrate, colour conversion on the GPU; openh264 as fallback) and serves it on
+  `localhost:48765`; `adb reverse` maps that port on the tablet and the page opens in
+  the tablet browser. Tap "전체 화면으로 시작" once for full screen.
+- The page decodes with WebCodecs in software: Android hardware decoders hold a
+  frame back. `h264sps.py` also marks the stream as having no frame reordering
+  (SPS VUI bitstream_restriction), so no decoder waits for later frames.
 - Touch on the tablet is sent back as touch events, the S Pen as the pointer.
-- Resolution: 1280x800 (default) gives about the same text size as the laptop.
+- **Wireless**: with the cable plugged once, adb over Wi-Fi is enabled; unplug it and
+  the stream moves to Wi-Fi by itself (the page reconnects within a second), plug it
+  back in and it returns to USB. After the tablet restarts, plug the cable once again.
+  On a slow Wi-Fi pick the 1280x800 resolution in the settings app.
+- Delay figures (encode, transfer, decode) go to `~/.cache/galaxy-multicontrol/daemon.log`;
+  open the page with `?stats` to see them on the tablet.
 
 ## Install (Ubuntu 24.04, GNOME)
 
@@ -78,6 +87,7 @@ cd galaxy-multicontrol
 | `aoa.py` | USB transport (AOA v2 HID) |
 | `ble_hid.py` | Bluetooth transport (BLE HID over GATT via BlueZ D-Bus) |
 | `display.py`, `web/` | extended display: virtual monitor → H.264 → tablet browser page, touch/pen back |
+| `h264sps.py` | SPS fix-up (no reordering) so the tablet decoder shows each frame at once |
 | `clip.py` | clipboard text both ways, laptop images → tablet, tablet screenshots → laptop (adb) |
 | `android/` | `ClipSet.java` sets the tablet clipboard; `build.sh` rebuilds the checked-in `gmc-clip.dex` |
 | `keymap.py` | Linux key codes → HID usages |

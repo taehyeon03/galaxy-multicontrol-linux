@@ -27,8 +27,10 @@ DEFAULTS = {
     "screenshot_sync": True,  # 태블릿 스크린샷 -> 노트북 클립보드 + 사진 폴더
     "screenshot_dir": "~/Pictures/Galaxy Tab",
     "mode": "control",        # control: 노트북 입력으로 태블릿 조작 / display: 태블릿을 노트북 확장 화면으로
-    "display_size": "1280x800",   # 확장 화면 해상도 (노트북과 글자 크기가 비슷한 값)
-    "display_kbps": 8000,     # 확장 화면 H.264 비트레이트
+    "display_size": "2560x1600",  # 확장 화면 해상도 (태블릿 원래 해상도)
+    "display_scale": 2,       # 확장 화면 GNOME 배율: 2 = 노트북과 비슷한 글자 크기로 선명하게
+    "display_kbps": 20000,    # 확장 화면 최대 비트레이트 (kbps)
+    "display_quality": 20,    # 화질 (VA-API qvbr quality-factor, 낮을수록 선명, 1..51)
     "display_port": 48765,    # 확장 화면 웹 서버 포트 (adb reverse로 태블릿 localhost에 연결)
 }
 

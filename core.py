@@ -211,11 +211,17 @@ class TabletInfo:
         return None
 
     def _loop(self):
+        last_usb_check = 0.0
         while True:
             self.want.wait()
             try:
                 if not self.serial or not self.adb_ok:
                     self._pick_serial()
+                elif ":" in self.serial or self.serial.startswith("adb-"):
+                    # on wireless adb: go back to the cable as soon as it is plugged in
+                    if time.time() - last_usb_check > 5:
+                        last_usb_check = time.time()
+                        self._pick_serial()
                 if not self.adb_ok:
                     self.adb_ok = self._static()
                     if not self.adb_ok:
@@ -579,10 +585,12 @@ class ExtendedDisplay:
 
     def tick(self, cfg, geom):
         want = cfg.get("mode") == "display"
-        w, h = (int(v) for v in str(cfg.get("display_size", "1280x800")).split("x"))
+        w, h = (int(v) for v in str(cfg.get("display_size", "2560x1600")).split("x"))
         off_px = geom.off / geom.l_len_mm * geom.l_len_px
         args = ["--width", str(w), "--height", str(h), "--port", str(cfg.get("display_port", 48765)),
-                "--kbps", str(cfg.get("display_kbps", 8000)), "--side", geom.side,
+                "--kbps", str(cfg.get("display_kbps", 20000)),
+                "--quality", str(cfg.get("display_quality", 20)),
+                "--scale", str(cfg.get("display_scale", 2)), "--side", geom.side,
                 "--offset-px", f"{off_px:.0f}"]
         if self.running and (not want or args != self.args):
             self.stop()
@@ -609,15 +617,39 @@ class ExtendedDisplay:
                              daemon=True).start()
 
     def _open_page(self, port):
+        """Map the port on the tablet (adb reverse) and open the page unless one is open
+        already: an open page reconnects by itself within a second."""
         try:
             serial = self.tablet.serial
+            # one transport at a time owns the port on the tablet: the old one (cable
+            # unplugged or plugged back in) is dropped first
+            for line in self.tablet._run("devices").splitlines()[1:]:
+                other = line.split("\t")[0]
+                if other and other != serial and line.endswith("\tdevice"):
+                    self.tablet._run("-s", other, "reverse", "--remove", f"tcp:{port}", timeout=5)
             self.tablet._run("-s", serial, "reverse", f"tcp:{port}", f"tcp:{port}", timeout=10)
+            log("확장 화면 포트 연결:", "USB" if ":" not in serial else "무선")
+            if self._clients(port, "drop"):          # a page on the old transport: move it over
+                time.sleep(0.5)
+            for _ in range(8):
+                time.sleep(0.5)
+                if self._clients(port):
+                    return
             self.tablet.shell(f"am start -a android.intent.action.VIEW -d http://localhost:{port}/",
                               timeout=10)
             log("태블릿에서 확장 화면 페이지 열기")
         except (subprocess.SubprocessError, OSError) as ex:
             self.opened_for = None
             log("태블릿 페이지 열기 실패:", ex)
+
+    @staticmethod
+    def _clients(port, path="status"):
+        import urllib.request
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/{path}", timeout=2) as r:
+                return json.loads(r.read()).get("clients", 0)
+        except (OSError, ValueError):
+            return 0
 
     def stop(self):
         if self.proc is not None and self.proc.poll() is None:

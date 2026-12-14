@@ -35,7 +35,7 @@ fi
 
 echo "== 파일 복사: $DEST"
 mkdir -p "$DEST" "$BIN" "$APPS" "$ICONS"
-cp "$SRC"/{aoa.py,ble_hid.py,clip.py,app.py,config.py,core.py,display.py,keymap.py} "$DEST"/
+cp "$SRC"/{aoa.py,ble_hid.py,clip.py,app.py,config.py,core.py,display.py,h264sps.py,keymap.py} "$DEST"/
 mkdir -p "$DEST/web" && cp "$SRC"/web/{index.html,app.js} "$DEST/web/"
 mkdir -p "$DEST/android" && cp "$SRC/android/gmc-clip.dex" "$DEST/android/"
 cp "$SRC/data/$ID.svg" "$ICONS/$ID.svg"
