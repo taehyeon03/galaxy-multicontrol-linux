@@ -372,6 +372,9 @@ class Window(Adw.ApplicationWindow):
         g.add(self.switch_row("클립보드 공유", "태블릿↔노트북 복사한 글자 공유, 노트북 이미지도 태블릿으로 (넘어갈 때 전달)", "clipboard_sync"))
         g.add(self.switch_row("스크린샷 공유", "태블릿 스크린샷을 노트북 클립보드와 사진/Galaxy Tab 폴더로",
                               "screenshot_sync"))
+        g.add(self.switch_row("PrtSc로 태블릿 캡처",
+                              "태블릿을 조작하는 중 PrtSc를 누르면 태블릿 화면 전체를 노트북 클립보드로",
+                              "prtsc_capture"))
         page.add(g)
 
         # --- general

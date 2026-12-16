@@ -26,6 +26,7 @@ DEFAULTS = {
     "clipboard_sync": True,   # 클립보드 양방향 공유 (adb 필요)
     "screenshot_sync": True,  # 태블릿 스크린샷 -> 노트북 클립보드 + 사진 폴더
     "screenshot_dir": "~/Pictures/Galaxy Tab",
+    "prtsc_capture": True,    # 태블릿 조작 중 PrtSc -> 태블릿 전체 화면을 노트북 클립보드로
     "mode": "control",        # control: 노트북 입력으로 태블릿 조작 / display: 태블릿을 노트북 확장 화면으로
     "display_size": "2560x1600",  # 확장 화면 해상도 (태블릿 원래 해상도)
     "display_scale": 2,       # 확장 화면 GNOME 배율: 2 = 노트북과 비슷한 글자 크기로 선명하게

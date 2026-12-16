@@ -82,6 +82,7 @@ class ClipSync:
         self.helper_serial = None  # tablet that has the current helper dex
         self.push_lock = threading.Lock()
         self.seen_shots = None
+        self.capturing = False
         if self.adb:
             threading.Thread(target=self._loop, daemon=True).start()
 
@@ -197,6 +198,35 @@ class ClipSync:
             self.log(f"노트북 이미지 → 태블릿 클립보드 ({max(1, len(data) // 1024)} KB)")
 
     # ---- screenshots
+    def capture_screen(self):
+        """PrtSc while controlling the tablet: whole tablet screen -> laptop clipboard
+        (and the screenshot folder). Runs off the input thread; one at a time."""
+        if self.capturing or not self.tablet.adb_ok:
+            return
+        self.capturing = True
+        threading.Thread(target=self._capture_screen, daemon=True).start()
+
+    def _capture_screen(self):
+        try:
+            data = self.tablet.capture()
+            if not data:
+                self.log("PrtSc: 태블릿 화면 캡처 실패")
+                self.notify("태블릿 화면을 캡처하지 못했어요")
+                return
+            dest_dir = os.path.expanduser(self.cfg.get("screenshot_dir", "~/Pictures/Galaxy Tab"))
+            os.makedirs(dest_dir, exist_ok=True)
+            local = os.path.join(dest_dir, time.strftime("tablet-%Y%m%d-%H%M%S.png"))
+            with open(local, "wb") as f:
+                f.write(data)
+            self.last_image = hashlib.sha1(data).hexdigest()   # don't push it back to the tablet
+            self.set_image(local)
+            self.log(f"PrtSc: 태블릿 화면 → 노트북 ({max(1, len(data) // 1024)} KB): {local}")
+            self.notify("태블릿 화면을 클립보드에 복사함")
+        except (subprocess.SubprocessError, OSError) as ex:
+            self.log("PrtSc 캡처 오류:", ex)
+        finally:
+            self.capturing = False
+
     def _poll_shots(self):
         found = []
         for d in SCREENSHOT_DIRS:

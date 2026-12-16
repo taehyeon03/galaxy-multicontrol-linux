@@ -10,7 +10,9 @@ Not affiliated with or endorsed by Samsung. "Galaxy" names the target device onl
 Also shares the clipboard (needs USB debugging or wireless debugging): text copied
 on the tablet is pasteable on the laptop, text or an image copied on the laptop is
 put in the tablet clipboard when the pointer moves to the tablet, and tablet
-screenshots go to the laptop clipboard and `~/Pictures/Galaxy Tab`. Laptop → tablet
+screenshots go to the laptop clipboard and `~/Pictures/Galaxy Tab`. While you are
+driving the tablet, **PrtSc** grabs the whole tablet screen to the laptop clipboard
+(and the same folder) instead of going to the tablet. Laptop → tablet
 runs a small helper (`android/gmc-clip.dex`, source `android/ClipSet.java`) with
 `app_process` over adb; nothing is installed on the tablet. A laptop image is saved
 on the tablet as `Pictures/Laptop/laptop-*.png` (only the latest is kept) so apps

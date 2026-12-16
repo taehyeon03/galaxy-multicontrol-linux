@@ -144,6 +144,18 @@ class TabletInfo:
         if self.serial:
             self._run("-s", self.serial, "pull", src, dst, timeout=30)
 
+    def capture(self, timeout=12):
+        """Whole-tablet screenshot as PNG bytes (empty on failure). exec-out keeps the
+        bytes raw; screencap -p grabs display 0 at its real resolution."""
+        if not self.serial:
+            return b""
+        try:
+            out = subprocess.run([self.adb, "-s", self.serial, "exec-out", "screencap", "-p"],
+                                 capture_output=True, timeout=timeout).stdout
+        except (subprocess.SubprocessError, OSError):
+            return b""
+        return out if out[:8] == b"\x89PNG\r\n\x1a\n" else b""
+
     def _pick_serial(self):
         """Prefer the USB connection; fall back to wireless adb (ip:5555)."""
         devs = [l.split("\t")[0] for l in self._run("devices").splitlines()[1:]
@@ -1136,6 +1148,15 @@ class Controller:
                         if self.hotkey_hit(a[1], a[2]):
                             self.deactivate()
                             return
+                        # PrtSc while driving the tablet: grab the tablet screen to the
+                        # laptop clipboard instead of sending the key (needs adb)
+                        if a[1] == e.KEY_SYSRQ and a[2] and self.tablet.adb_ok \
+                                and self.cfg.get("prtsc_capture", True):
+                            self.clip.capture_screen()
+                            continue
+                        if a[1] == e.KEY_SYSRQ and self.tablet.adb_ok \
+                                and self.cfg.get("prtsc_capture", True):
+                            continue    # swallow the release too
                         self._key(a[1], a[2])
             self._flush(mdx, mdy, wheel, pan)
         except usb.core.USBError as ex:
